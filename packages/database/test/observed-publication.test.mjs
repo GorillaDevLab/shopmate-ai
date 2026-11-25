@@ -439,13 +439,18 @@ async function assertManifestFactIdentity(state) {
     ["listing-1", "listing-4"],
   );
 
-  const other = await stageManifest(state.attester, context, {
+  await assertRetainedManifestFacts(state, first, corrected);
+}
+
+async function assertRetainedManifestFacts(state, first, second) {
+  const { attester, current } = state;
+  const other = await stageManifest(attester, current, {
     start: "2026-01-01T10:00:00.000Z",
     through: windowEnd,
-    pages: 1,
   });
-  await stagePage(state.attester, context, other, 0, first);
-  assert.equal(await stageTerminal(state.attester, context, other, 1, 1), 10000);
+  await stagePage(attester, current, other, 0, first);
+  await stagePage(attester, current, other, 1, second);
+  assert.equal(await stageTerminal(attester, current, other, 2, 2), 10000);
 }
 
 function stageIdentityManifest(state, minute, subject = "certified-sku", through = clockNow) {
@@ -742,7 +747,12 @@ async function readPage(client, request, user = principal) {
   return result.rows[0].result;
 }
 
-async function stagePublication(state, label, sequences, { through = clockNow, counts } = {}) {
+async function stagePublication(
+  state,
+  label,
+  sequences,
+  { through = clockNow, counts, versions = {} } = {},
+) {
   const context = state.current;
   const request = publicationRequest(context, label, { through });
   const manifest = await stageManifest(state.attester, context, {
@@ -751,7 +761,7 @@ async function stagePublication(state, label, sequences, { through = clockNow, c
     pages: sequences.length || 1,
   });
   const bytes = sequences.map((sequence) =>
-    listingBytes(context, sequence, { subject: request.subject }),
+    listingBytes(context, sequence, { subject: request.subject, ...versions[sequence] }),
   );
   if (!bytes.length) bytes.push("[  ]");
   for (const [index, body] of bytes.entries()) {
@@ -1045,7 +1055,7 @@ async function assertReadAuthority(state) {
 }
 
 async function assertPublicationOrdinals(state) {
-  const { request, original, publication } = state.certified;
+  const { request, original } = state.certified;
   await assert.rejects(
     publish(state.publisher, { ...request, expectedSequence: 3 }),
     bounded.conflict,
@@ -1071,16 +1081,102 @@ async function assertPublicationOrdinals(state) {
   assert.equal(update.rowCount, 1);
   const fresh = await connect(state, loginUrl(state.url, publisherLogin));
   assert.equal(await publish(fresh, request), original);
-  const newer = await stagePublication(state, "sealed-partial", [103], {
-    through: clockAfter,
-    counts: [1, 1],
-  });
-  const second = JSON.parse(await publish(fresh, { ...newer.request, expectedSequence: 2 }));
-  assert.equal(second.publicationSequence, 2);
-  assert.equal(second.availableAt, clockAfter);
-  assert.equal(second.clockRevision, 2);
-  assert.notEqual(second.publicationHash, publication.publicationHash);
+  await assertSuccessivePublicationLineage(state, fresh);
   assert.equal(await publish(fresh, request), original);
+}
+
+async function assertRejectedCompleteOmission(state, publisher, label) {
+  const omitted = await stagePublication(state, label, [101], {
+    through: "2026-01-05T04:00:00.000Z",
+  });
+  await assert.rejects(
+    stageTerminal(state.attester, state.current, omitted.manifest, 1, 1),
+    bounded.conflict,
+  );
+  await assert.rejects(
+    publish(publisher, { ...omitted.request, expectedSequence: 2 }),
+    bounded.unavailable,
+  );
+  assert.equal(await stageTerminal(state.attester, state.current, omitted.manifest, 2, 1), 5000);
+
+  const unrelated = await stagePublication(state, label, [111], {
+    through: "2026-01-05T06:00:00.000Z",
+  });
+  await assert.rejects(
+    stageTerminal(state.attester, state.current, unrelated.manifest, 1, 1),
+    bounded.conflict,
+  );
+}
+
+async function stageCorrectedListing(state, label, through, retained = []) {
+  return stagePublication(state, label, [...retained, 103], {
+    through,
+    counts: [2, retained.length + 1],
+    versions: {
+      103: {
+        factId: "listing-101",
+        priorVersion: "observed-v1:g:0:e:101",
+        observedAt: "2026-01-05T12:00:00.000Z",
+      },
+    },
+  });
+}
+
+async function assertSelectedListing(state, certificate, bytes, sequence) {
+  const request = pageRequest(certificate, state.current.consumerGrant, 1);
+  const text = await readPage(state.consumer, request);
+  const page = JSON.parse(text);
+  assert.deepEqual(
+    page.records.map((fact) => fact.sequence),
+    [sequence],
+  );
+  assert.deepEqual(page.terminalCoverage, { coverageBasisPoints: 10000 });
+  assert.ok(text.endsWith(',"records":' + bytes + "}"));
+}
+
+async function assertSuccessivePublicationLineage(state, publisher) {
+  const label = state.certified.publication.subject.externalSkuId;
+  await assertRejectedCompleteOmission(state, publisher, label);
+  const stale = await stagePublication(state, label, [101], {
+    through: "2026-01-05T20:00:00.000Z",
+    counts: [2, 1],
+  });
+  await stageCorrectedListing(state, label, "2026-01-05T16:00:00.000Z");
+  assert.equal(await stageTerminal(state.attester, state.current, stale.manifest, 2, 1), 5000);
+  await assert.rejects(
+    publish(publisher, { ...stale.request, expectedSequence: 2 }),
+    bounded.conflict,
+  );
+  await assertStaleTerminal(state, label);
+  const early = await stagePublication(state, label, [100, 101], {
+    through: "2026-01-05T08:00:00.000Z",
+    counts: [2, 2],
+  });
+  const earlyRequest = { ...early.request, expectedSequence: 2 };
+  const beforeCorrection = await publish(publisher, earlyRequest);
+  await assertSelectedListing(state, JSON.parse(beforeCorrection), early.bytes[1], 101);
+  const corrected = await stageCorrectedListing(state, label, clockAfter, [100]);
+  const latest = JSON.parse(
+    await publish(publisher, { ...corrected.request, expectedSequence: 3 }),
+  );
+  assert.equal(latest.publicationSequence, 3);
+  assert.equal(latest.availableAt, clockAfter);
+  assert.equal(latest.clockRevision, 2);
+  assert.equal(latest.recordCount, 2);
+  assert.notEqual(latest.publicationHash, state.certified.publication.publicationHash);
+  assert.equal(corrected.bytes[0], early.bytes[0]);
+  await assertSelectedListing(state, latest, corrected.bytes[1], 103);
+  assert.equal(await publish(publisher, earlyRequest), beforeCorrection);
+}
+
+async function assertStaleTerminal(state, label) {
+  const stale = await stagePublication(state, label, [101], {
+    through: "2026-01-05T22:00:00.000Z",
+  });
+  await assert.rejects(
+    stageTerminal(state.attester, state.current, stale.manifest, 2, 1),
+    bounded.conflict,
+  );
 }
 
 async function certificateGraph(state) {
@@ -1376,7 +1472,7 @@ function registerSealCases(state) {
     assertPublicationAuthority(state));
   test("read requires a live scoped grant and exact sealed page identity", () =>
     assertReadAuthority(state));
-  test("publication ordinals reject gaps and forks and replay the original certified bytes after clock advance", () =>
+  test("publication ordinals reject gaps, forks and incomplete lineage while preserving temporal replay", () =>
     assertPublicationOrdinals(state));
   test("concurrent exact duplicate seals return one committed original publication", () =>
     assertDuplicatePublication(state));

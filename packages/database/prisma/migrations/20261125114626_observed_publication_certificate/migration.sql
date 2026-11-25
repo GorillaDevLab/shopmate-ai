@@ -86,6 +86,7 @@ CREATE TABLE observed_publication.source_fact_ids (
   manifest_id UUID NOT NULL,
   page_index INTEGER NOT NULL,
   fact_id TEXT COLLATE "C" NOT NULL CHECK (public.observed_opaque_text(fact_id,256)),
+  sequence BIGINT NOT NULL CHECK (sequence BETWEEN 1 AND 9007199254740991),
   PRIMARY KEY (manifest_id,fact_id),
   FOREIGN KEY (manifest_id,page_index)
     REFERENCES observed_publication.source_pages(manifest_id,page_index) ON DELETE RESTRICT
@@ -99,6 +100,7 @@ CREATE TABLE observed_publication.source_fact_versions (
   subject_kind TEXT COLLATE "C" NOT NULL,
   subject_id TEXT COLLATE "C" NOT NULL,
   prior_sequence BIGINT CHECK (prior_sequence BETWEEN 1 AND sequence-1),
+  observed_at TIMESTAMPTZ NOT NULL CHECK (public.observed_time(observed_at)),
   fact_hash TEXT COLLATE "C" NOT NULL CHECK (fact_hash ~ '^[0-9a-f]{64}$'),
   manifest_id UUID NOT NULL,
   page_index INTEGER NOT NULL,
@@ -394,12 +396,9 @@ LANGUAGE SQL IMMUTABLE STRICT SET search_path=pg_catalog,pg_temp AS $$
     'observed-v1:g:'||scope_.generation||':e:' AS prefix_) AS context
 $$;
 
-CREATE FUNCTION observed_publication.inspect_source_page(
-  source_ observed_publication.source_manifests, bytes_ BYTEA,
-  OUT record_count INTEGER, OUT first_sequence BIGINT, OUT last_sequence BIGINT, OUT fact_ids TEXT[], OUT versions JSONB
-) RETURNS RECORD
-LANGUAGE plpgsql STABLE SET search_path=pg_catalog,pg_temp AS $$
-DECLARE raw_ TEXT; scope_ public.observed_scopes; ordered_ BOOLEAN; unique_ BOOLEAN; valid_ BOOLEAN;
+CREATE FUNCTION observed_publication.source_page_json(bytes_ BYTEA) RETURNS JSON
+LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
+DECLARE raw_ TEXT;
 BEGIN
   IF octet_length(bytes_)>1048576 THEN
     RAISE EXCEPTION 'Observed source bound exceeded' USING ERRCODE='22003';
@@ -408,22 +407,35 @@ BEGIN
   IF (raw_ IS JSON ARRAY WITH UNIQUE KEYS) IS NOT TRUE THEN
     RAISE EXCEPTION 'Invalid observed source input' USING ERRCODE='22023';
   END IF;
-  IF json_array_length(raw_::json)>200 THEN RAISE EXCEPTION 'Observed source bound exceeded' USING ERRCODE='22003'; END IF;
+  IF json_array_length(raw_::json)>200 THEN
+    RAISE EXCEPTION 'Observed source bound exceeded' USING ERRCODE='22003';
+  END IF;
+  RETURN raw_::json;
+END
+$$;
+
+CREATE FUNCTION observed_publication.inspect_source_page(
+  source_ observed_publication.source_manifests, bytes_ BYTEA,
+  OUT record_count INTEGER, OUT first_sequence BIGINT, OUT last_sequence BIGINT, OUT versions JSONB
+) RETURNS RECORD
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog,pg_temp AS $$
+DECLARE page_ JSON; scope_ public.observed_scopes; ordered_ BOOLEAN; unique_ BOOLEAN; valid_ BOOLEAN;
+BEGIN
+  page_:=observed_publication.source_page_json(bytes_);
   SELECT * INTO scope_ FROM public.observed_scopes AS s WHERE s."scopeId"=source_.scope_id;
   -- The source fact version v1 hash covers the original UTF-8 fact object excluding array delimiters.
   SELECT count(*)::integer,min(sequence_)::bigint,max(sequence_)::bigint,
-    coalesce(array_agg(fact_id_ ORDER BY ordinal_),ARRAY[]::text[]),
     coalesce(jsonb_agg(jsonb_build_object('sequence',sequence_,'fact_id',fact_id_,
-      'fact_hash',encode(sha256(convert_to(original_::text,'UTF8')),'hex'),
+      'fact_hash',encode(sha256(convert_to(original_::text,'UTF8')),'hex'),'observed_at',original_->>'observedAt',
       'prior_sequence',CASE WHEN record_valid_ THEN split_part(original_->>'priorVersion',':',5)::bigint END)),
       '[]'::jsonb),
     bool_and(prior_ IS NULL OR prior_<sequence_),count(*)=count(DISTINCT fact_id_ COLLATE "C"),
     bool_and(record_valid_ IS TRUE)
-  INTO record_count,first_sequence,last_sequence,fact_ids,versions,ordered_,unique_,valid_
+  INTO record_count,first_sequence,last_sequence,versions,ordered_,unique_,valid_
   FROM (SELECT original_,original_->>'factId' AS fact_id_,ordinal_,sequence_,
       lag(sequence_) OVER (ORDER BY ordinal_) AS prior_,
       observed_publication.valid_record(original_,source_,scope_) AS record_valid_
-    FROM json_array_elements(raw_::json) WITH ORDINALITY AS records(original_,ordinal_)
+    FROM json_array_elements(page_) WITH ORDINALITY AS records(original_,ordinal_)
     CROSS JOIN LATERAL (SELECT public.observed_json_number(original_::jsonb->'sequence') AS sequence_) AS n) AS decoded;
   IF NOT unique_ OR (record_count>0 AND valid_ IS NOT TRUE) THEN
     RAISE EXCEPTION 'Invalid observed source input' USING ERRCODE='22023';
@@ -435,17 +447,18 @@ EXCEPTION
 END
 $$;
 
-CREATE FUNCTION observed_publication.append_source_fact_ids(manifest_ UUID, position_ INTEGER, ids_ TEXT[])
+CREATE FUNCTION observed_publication.append_source_fact_ids(manifest_ UUID, position_ INTEGER, claims_ JSONB)
 RETURNS VOID
 LANGUAGE plpgsql VOLATILE SET search_path=pg_catalog,pg_temp AS $$
 DECLARE inserted_ INTEGER;
 BEGIN
-  INSERT INTO observed_publication.source_fact_ids (manifest_id,page_index,fact_id)
-    SELECT manifest_,position_,fact_id FROM unnest(ids_) AS facts(fact_id)
+  INSERT INTO observed_publication.source_fact_ids (manifest_id,page_index,fact_id,sequence)
+    SELECT manifest_,position_,v.fact_id,v.sequence
+    FROM jsonb_to_recordset(claims_) AS v(sequence BIGINT,fact_id TEXT)
     ON CONFLICT (manifest_id,fact_id) DO NOTHING;
   GET DIAGNOSTICS inserted_=ROW_COUNT;
   -- Roll back the page and its memberships together without exposing the conflicting ID.
-  IF inserted_<>cardinality(ids_) THEN
+  IF inserted_<>jsonb_array_length(claims_) THEN
     RAISE EXCEPTION 'Observed source conflict' USING ERRCODE='OP002';
   END IF;
 END
@@ -457,10 +470,11 @@ CREATE FUNCTION observed_publication.append_source_fact_versions(
 LANGUAGE plpgsql VOLATILE SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
   INSERT INTO observed_publication.source_fact_versions
-    (scope_id,domain,sequence,fact_id,subject_kind,subject_id,prior_sequence,fact_hash,manifest_id,page_index)
+    (scope_id,domain,sequence,fact_id,subject_kind,subject_id,prior_sequence,observed_at,fact_hash,manifest_id,page_index)
     SELECT source_.scope_id,source_.domain,v.sequence,v.fact_id,source_.subject_kind,source_.subject_id,
-      v.prior_sequence,v.fact_hash,source_.manifest_id,position_
-    FROM jsonb_to_recordset(claims_) AS v(sequence BIGINT,fact_id TEXT,prior_sequence BIGINT,fact_hash TEXT)
+      v.prior_sequence,v.observed_at,v.fact_hash,source_.manifest_id,position_
+    FROM jsonb_to_recordset(claims_) AS
+      v(sequence BIGINT,fact_id TEXT,prior_sequence BIGINT,observed_at TIMESTAMPTZ,fact_hash TEXT)
     ON CONFLICT DO NOTHING;
   -- A skipped insert can only be an exact reuse. A prior and its child may arrive in either order.
   IF EXISTS (
@@ -486,11 +500,25 @@ BEGIN
 END
 $$;
 
+CREATE FUNCTION observed_publication.check_source_page_order(manifest_ UUID, position_ INTEGER, first_ BIGINT)
+RETURNS VOID
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog,pg_temp AS $$
+DECLARE prior_ BIGINT;
+BEGIN
+  IF position_=0 THEN RETURN; END IF;
+  SELECT p.last_sequence INTO prior_ FROM observed_publication.source_pages AS p
+    WHERE p.manifest_id=manifest_ AND p.page_index=position_-1;
+  IF prior_ IS NULL OR prior_>=first_ THEN
+    RAISE EXCEPTION 'Observed source conflict' USING ERRCODE='OP002';
+  END IF;
+END
+$$;
+
 CREATE FUNCTION observed_publication.stage_page(
   manifest_ UUID, principal_ TEXT, grant_ TEXT, position_ INTEGER, bytes_ BYTEA
 ) RETURNS VOID
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
-DECLARE source_ observed_publication.source_manifests; stats_ RECORD; existing_ BYTEA; prior_ BIGINT;
+DECLARE source_ observed_publication.source_manifests; stats_ RECORD; existing_ BYTEA;
 BEGIN
   source_:=observed_publication.lock_manifest(manifest_,principal_,grant_);
   IF position_ IS NULL OR position_ NOT BETWEEN 0 AND source_.page_count-1 THEN
@@ -511,19 +539,13 @@ BEGIN
   IF stats_.record_count=0 AND source_.page_count<>1 THEN
     RAISE EXCEPTION 'Invalid observed source input' USING ERRCODE='22023';
   END IF;
-  IF position_>0 THEN
-    SELECT p.last_sequence INTO prior_ FROM observed_publication.source_pages AS p
-      WHERE p.manifest_id=manifest_ AND p.page_index=position_-1;
-    IF prior_ IS NULL OR prior_>=stats_.first_sequence THEN
-      RAISE EXCEPTION 'Observed source conflict' USING ERRCODE='OP002';
-    END IF;
-  END IF;
+  PERFORM observed_publication.check_source_page_order(manifest_,position_,stats_.first_sequence);
   PERFORM observed_publication.recheck_authority(source_.scope_id,principal_,'ATTEST_SOURCE',source_.domain,grant_);
   INSERT INTO observed_publication.source_pages
     (manifest_id,page_index,records_bytes,records_hash,record_count,first_sequence,last_sequence)
     VALUES (manifest_,position_,bytes_,encode(sha256(bytes_),'hex'),
       stats_.record_count,stats_.first_sequence,stats_.last_sequence);
-  PERFORM observed_publication.append_source_fact_ids(manifest_,position_,stats_.fact_ids);
+  PERFORM observed_publication.append_source_fact_ids(manifest_,position_,stats_.versions);
   PERFORM observed_publication.append_source_fact_versions(source_,position_,stats_.versions);
 END
 $$;
@@ -531,6 +553,36 @@ $$;
 CREATE FUNCTION observed_publication.coverage_bps(eligible_ BIGINT, covered_ BIGINT) RETURNS INTEGER
 LANGUAGE SQL IMMUTABLE STRICT SET search_path=pg_catalog,pg_temp AS $$
   SELECT CASE eligible_ WHEN 0 THEN 10000 ELSE div(covered_::numeric*10000,eligible_)::integer END
+$$;
+
+-- Only a terminal-attested manifest makes its exact selected versions authoritative for other snapshots.
+-- Reused versions may have originated in a different manifest. Eligibility follows the scoped membership and observedAt.
+CREATE FUNCTION observed_publication.check_source_lineage(
+  source_ observed_publication.source_manifests, complete_ BOOLEAN
+) RETURNS VOID
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+  IF EXISTS (
+    WITH latest AS (
+      SELECT f.fact_id,max(f.sequence) AS sequence
+      FROM observed_publication.source_manifests AS m
+      JOIN observed_publication.source_fact_ids AS f USING (manifest_id)
+      JOIN observed_publication.source_fact_versions AS v
+        ON (v.scope_id,v.domain,v.sequence,v.fact_id)=(m.scope_id,m.domain,f.sequence,f.fact_id)
+      LEFT JOIN observed_publication.source_terminals AS t ON t.manifest_id=m.manifest_id
+      WHERE (m.scope_id,m.domain,m.subject_kind,m.subject_id,m.period_start,m.period_end)
+        =(source_.scope_id,source_.domain,source_.subject_kind,source_.subject_id,source_.period_start,source_.period_end)
+        AND v.observed_at<=source_.through AND (m.manifest_id=source_.manifest_id OR t.manifest_id IS NOT NULL)
+      GROUP BY f.fact_id
+    ), candidate AS (
+      SELECT f.fact_id,f.sequence FROM observed_publication.source_fact_ids AS f
+      WHERE f.manifest_id=source_.manifest_id
+    )
+    SELECT FROM latest FULL JOIN candidate USING (fact_id)
+    WHERE latest.sequence IS DISTINCT FROM candidate.sequence
+      AND (complete_ OR candidate.sequence IS NOT NULL)
+  ) THEN RAISE EXCEPTION 'Observed source conflict' USING ERRCODE='OP002'; END IF;
+END
 $$;
 
 CREATE FUNCTION observed_publication.stage_terminal(
@@ -553,6 +605,9 @@ BEGIN
   SELECT * INTO existing_ FROM observed_publication.source_terminals AS t WHERE t.manifest_id=manifest_;
   IF FOUND AND (eligible_,covered_)<>(existing_.eligible_count,existing_.covered_count) THEN
     RAISE EXCEPTION 'Observed source conflict' USING ERRCODE='OP002';
+  END IF;
+  IF existing_.manifest_id IS NULL THEN
+    PERFORM observed_publication.check_source_lineage(source_,eligible_=covered_);
   END IF;
   PERFORM observed_publication.recheck_authority(source_.scope_id,principal_,'ATTEST_SOURCE',source_.domain,grant_);
   IF existing_.manifest_id IS NULL THEN
@@ -735,15 +790,14 @@ BEGIN
     OR (page_.record_count=0 AND source_.page_count<>1)
     OR (prior_sequence_ IS NOT NULL AND prior_sequence_>=page_.first_sequence)
     OR EXISTS (
-      SELECT FROM unnest(inspected_.fact_ids) AS actual(id)
-      LEFT JOIN observed_publication.source_fact_ids AS f ON (f.manifest_id,f.fact_id)=(source_.manifest_id,actual.id)
-      WHERE f.page_index IS DISTINCT FROM page_.page_index
-    )
-    OR EXISTS (
-      SELECT FROM jsonb_to_recordset(inspected_.versions) AS actual(sequence BIGINT,fact_hash TEXT)
+      SELECT FROM jsonb_to_recordset(inspected_.versions) AS
+        actual(sequence BIGINT,fact_id TEXT,observed_at TIMESTAMPTZ,fact_hash TEXT)
+      LEFT JOIN observed_publication.source_fact_ids AS f
+        ON (f.manifest_id,f.fact_id)=(source_.manifest_id,actual.fact_id)
       LEFT JOIN observed_publication.source_fact_versions AS v
         ON (v.scope_id,v.domain,v.sequence)=(source_.scope_id,source_.domain,actual.sequence)
-      WHERE v.fact_hash IS DISTINCT FROM actual.fact_hash
+      WHERE (f.page_index,f.sequence,v.fact_id,v.fact_hash,v.observed_at)
+        IS DISTINCT FROM (page_.page_index,actual.sequence,actual.fact_id,actual.fact_hash,actual.observed_at)
     )
   THEN RAISE EXCEPTION 'Observed source conflict' USING ERRCODE='OP002'; END IF;
 END
@@ -772,6 +826,7 @@ DECLARE terminal_ observed_publication.source_terminals; page_ observed_publicat
 BEGIN
   SELECT * INTO terminal_ FROM observed_publication.source_terminals AS t WHERE t.manifest_id=source_.manifest_id;
   IF NOT FOUND THEN RAISE EXCEPTION 'Observed source unavailable' USING ERRCODE='OP001'; END IF;
+  PERFORM observed_publication.check_source_lineage(source_,terminal_.eligible_count=terminal_.covered_count);
   record_count:=0;
   pages:=ARRAY[]::jsonb[];
   FOR page_ IN SELECT * FROM observed_publication.source_pages AS p
