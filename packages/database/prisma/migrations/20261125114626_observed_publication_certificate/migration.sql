@@ -91,6 +91,29 @@ CREATE TABLE observed_publication.source_fact_ids (
     REFERENCES observed_publication.source_pages(manifest_id,page_index) ON DELETE RESTRICT
 );
 
+CREATE TABLE observed_publication.source_fact_versions (
+  scope_id UUID NOT NULL,
+  domain TEXT COLLATE "C" NOT NULL,
+  sequence BIGINT NOT NULL CHECK (sequence BETWEEN 1 AND 9007199254740991),
+  fact_id TEXT COLLATE "C" NOT NULL CHECK (public.observed_opaque_text(fact_id,256)),
+  subject_kind TEXT COLLATE "C" NOT NULL,
+  subject_id TEXT COLLATE "C" NOT NULL,
+  prior_sequence BIGINT CHECK (prior_sequence BETWEEN 1 AND sequence-1),
+  fact_hash TEXT COLLATE "C" NOT NULL CHECK (fact_hash ~ '^[0-9a-f]{64}$'),
+  manifest_id UUID NOT NULL,
+  page_index INTEGER NOT NULL,
+  PRIMARY KEY (scope_id,domain,sequence),
+  CHECK (public.observed_subject_valid(domain,subject_kind,subject_id) IS TRUE),
+  FOREIGN KEY (manifest_id,page_index)
+    REFERENCES observed_publication.source_pages(manifest_id,page_index) ON DELETE RESTRICT
+);
+
+CREATE UNIQUE INDEX source_fact_versions_root ON observed_publication.source_fact_versions
+  (scope_id,domain,fact_id) WHERE prior_sequence IS NULL;
+-- A scoped prior sequence can have only one child, even before the prior is visible.
+CREATE UNIQUE INDEX source_fact_versions_child ON observed_publication.source_fact_versions
+  (scope_id,domain,prior_sequence) WHERE prior_sequence IS NOT NULL;
+
 CREATE TABLE observed_publication.source_terminals (
   manifest_id UUID PRIMARY KEY REFERENCES observed_publication.source_manifests(manifest_id) ON DELETE RESTRICT,
   eligible_count BIGINT NOT NULL CHECK (eligible_count BETWEEN 0 AND 9007199254740991),
@@ -129,7 +152,8 @@ CREATE TABLE observed_publication.certificate_pages (
 DO $$
 DECLARE table_ TEXT;
 BEGIN
-  FOREACH table_ IN ARRAY ARRAY['source_manifests','source_pages','source_fact_ids','source_terminals','certificates','certificate_pages']
+  FOREACH table_ IN ARRAY ARRAY['source_manifests','source_pages','source_fact_ids','source_fact_versions',
+    'source_terminals','certificates','certificate_pages']
   LOOP
     EXECUTE format('ALTER TABLE observed_publication.%I ENABLE ROW LEVEL SECURITY',table_);
     EXECUTE format('ALTER TABLE observed_publication.%I FORCE ROW LEVEL SECURITY',table_);
@@ -372,7 +396,7 @@ $$;
 
 CREATE FUNCTION observed_publication.inspect_source_page(
   source_ observed_publication.source_manifests, bytes_ BYTEA,
-  OUT record_count INTEGER, OUT first_sequence BIGINT, OUT last_sequence BIGINT, OUT fact_ids TEXT[]
+  OUT record_count INTEGER, OUT first_sequence BIGINT, OUT last_sequence BIGINT, OUT fact_ids TEXT[], OUT versions JSONB
 ) RETURNS RECORD
 LANGUAGE plpgsql STABLE SET search_path=pg_catalog,pg_temp AS $$
 DECLARE raw_ TEXT; scope_ public.observed_scopes; ordered_ BOOLEAN; unique_ BOOLEAN; valid_ BOOLEAN;
@@ -386,12 +410,17 @@ BEGIN
   END IF;
   IF json_array_length(raw_::json)>200 THEN RAISE EXCEPTION 'Observed source bound exceeded' USING ERRCODE='22003'; END IF;
   SELECT * INTO scope_ FROM public.observed_scopes AS s WHERE s."scopeId"=source_.scope_id;
+  -- The source fact version v1 hash covers the original UTF-8 fact object excluding array delimiters.
   SELECT count(*)::integer,min(sequence_)::bigint,max(sequence_)::bigint,
     coalesce(array_agg(fact_id_ ORDER BY ordinal_),ARRAY[]::text[]),
+    coalesce(jsonb_agg(jsonb_build_object('sequence',sequence_,'fact_id',fact_id_,
+      'fact_hash',encode(sha256(convert_to(original_::text,'UTF8')),'hex'),
+      'prior_sequence',CASE WHEN record_valid_ THEN split_part(original_->>'priorVersion',':',5)::bigint END)),
+      '[]'::jsonb),
     bool_and(prior_ IS NULL OR prior_<sequence_),count(*)=count(DISTINCT fact_id_ COLLATE "C"),
     bool_and(record_valid_ IS TRUE)
-  INTO record_count,first_sequence,last_sequence,fact_ids,ordered_,unique_,valid_
-  FROM (SELECT original_->>'factId' AS fact_id_, ordinal_, sequence_,
+  INTO record_count,first_sequence,last_sequence,fact_ids,versions,ordered_,unique_,valid_
+  FROM (SELECT original_,original_->>'factId' AS fact_id_,ordinal_,sequence_,
       lag(sequence_) OVER (ORDER BY ordinal_) AS prior_,
       observed_publication.valid_record(original_,source_,scope_) AS record_valid_
     FROM json_array_elements(raw_::json) WITH ORDINALITY AS records(original_,ordinal_)
@@ -417,6 +446,41 @@ BEGIN
   GET DIAGNOSTICS inserted_=ROW_COUNT;
   -- Roll back the page and its memberships together without exposing the conflicting ID.
   IF inserted_<>cardinality(ids_) THEN
+    RAISE EXCEPTION 'Observed source conflict' USING ERRCODE='OP002';
+  END IF;
+END
+$$;
+
+CREATE FUNCTION observed_publication.append_source_fact_versions(
+  source_ observed_publication.source_manifests, position_ INTEGER, claims_ JSONB
+) RETURNS VOID
+LANGUAGE plpgsql VOLATILE SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+  INSERT INTO observed_publication.source_fact_versions
+    (scope_id,domain,sequence,fact_id,subject_kind,subject_id,prior_sequence,fact_hash,manifest_id,page_index)
+    SELECT source_.scope_id,source_.domain,v.sequence,v.fact_id,source_.subject_kind,source_.subject_id,
+      v.prior_sequence,v.fact_hash,source_.manifest_id,position_
+    FROM jsonb_to_recordset(claims_) AS v(sequence BIGINT,fact_id TEXT,prior_sequence BIGINT,fact_hash TEXT)
+    ON CONFLICT DO NOTHING;
+  -- A skipped insert can only be an exact reuse. A prior and its child may arrive in either order.
+  IF EXISTS (
+    WITH claims AS (
+      SELECT * FROM jsonb_to_recordset(claims_) AS v(sequence BIGINT,fact_id TEXT,prior_sequence BIGINT,fact_hash TEXT)
+    )
+    SELECT 1 FROM claims AS v LEFT JOIN observed_publication.source_fact_versions AS stored
+      ON (stored.scope_id,stored.domain,stored.sequence)=(source_.scope_id,source_.domain,v.sequence)
+      WHERE stored.fact_hash IS DISTINCT FROM v.fact_hash
+    UNION ALL
+    SELECT 1 FROM claims AS v JOIN observed_publication.source_fact_versions AS prior
+      ON (prior.scope_id,prior.domain,prior.sequence)=(source_.scope_id,source_.domain,v.prior_sequence)
+      WHERE (prior.fact_id,prior.subject_kind,prior.subject_id)
+        IS DISTINCT FROM (v.fact_id,source_.subject_kind,source_.subject_id)
+    UNION ALL
+    SELECT 1 FROM claims AS v JOIN observed_publication.source_fact_versions AS child
+      ON (child.scope_id,child.domain,child.prior_sequence)=(source_.scope_id,source_.domain,v.sequence)
+      WHERE (child.fact_id,child.subject_kind,child.subject_id)
+        IS DISTINCT FROM (v.fact_id,source_.subject_kind,source_.subject_id)
+  ) THEN
     RAISE EXCEPTION 'Observed source conflict' USING ERRCODE='OP002';
   END IF;
 END
@@ -460,6 +524,7 @@ BEGIN
     VALUES (manifest_,position_,bytes_,encode(sha256(bytes_),'hex'),
       stats_.record_count,stats_.first_sequence,stats_.last_sequence);
   PERFORM observed_publication.append_source_fact_ids(manifest_,position_,stats_.fact_ids);
+  PERFORM observed_publication.append_source_fact_versions(source_,position_,stats_.versions);
 END
 $$;
 

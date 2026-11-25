@@ -245,8 +245,11 @@ async function stageTerminal(client, context, manifest, eligible, covered) {
 
 function listingBytes(context, sequence, patch = {}) {
   const time = "2026-01-02T00:00:00.000Z";
+  const sku = patch.subject?.externalSkuId ?? "certified-sku";
   const payload =
-    '{"externalSkuId":"certified-sku", "listedAt":"' +
+    '{"externalSkuId":' +
+    JSON.stringify(sku) +
+    ', "listedAt":"' +
     time +
     '", "effectiveAt":"' +
     time +
@@ -257,7 +260,7 @@ function listingBytes(context, sequence, patch = {}) {
     binding: context.binding,
     generation: context.scope.generation,
     domain: "LISTING",
-    subject: { kind: "SKU", externalSkuId: "certified-sku" },
+    subject: { kind: "SKU", externalSkuId: sku },
     factId: "listing-" + sequence,
     sequence,
     priorVersion: null,
@@ -290,6 +293,7 @@ async function assertPrivate(state) {
     "source_manifests",
     "source_pages",
     "source_fact_ids",
+    "source_fact_versions",
     "source_terminals",
     "certificates",
     "certificate_pages",
@@ -443,6 +447,102 @@ async function assertManifestFactIdentity(state) {
   assert.equal(await stageTerminal(state.attester, context, other, 1, 1), 10000);
 }
 
+function stageIdentityManifest(state, minute, subject = "certified-sku", through = clockNow) {
+  return stageManifest(state.attester, state.current, {
+    start: "2026-01-01T00:" + String(minute).padStart(2, "0") + ":00.000Z",
+    subject,
+    through,
+    pages: 1,
+  });
+}
+
+async function assertScopedVersionIdentity(state) {
+  const { attester, current } = state;
+  const original = listingBytes(current, 70);
+  const first = await stageIdentityManifest(state, 10);
+  await stagePage(attester, current, first, 0, original);
+  assert.equal(await stageTerminal(attester, current, first, 1, 1), 10000);
+  const second = await stageIdentityManifest(state, 11, "certified-sku", windowEnd);
+  for (const fork of [
+    listingBytes(current, 70, { factId: "fork-70" }),
+    listingBytes(current, 70, { observedAt: "2026-01-02T01:00:00.000Z" }),
+  ]) {
+    await assert.rejects(stagePage(attester, current, second, 0, fork), bounded.conflict);
+  }
+  await stagePage(attester, current, second, 0, original);
+  assert.equal(await stageTerminal(attester, current, second, 1, 1), 10000);
+}
+
+async function assertKnownSourcePredecessor(state) {
+  const { attester, current } = state;
+  const first = await stageIdentityManifest(state, 12);
+  await stagePage(attester, current, first, 0, listingBytes(current, 80));
+  const next = await stageIdentityManifest(state, 13);
+  const priorVersion = "observed-v1:g:0:e:80";
+  await assert.rejects(
+    stagePage(attester, current, next, 0, listingBytes(current, 82, { priorVersion })),
+    bounded.conflict,
+  );
+  const otherSubject = await stageIdentityManifest(state, 14, "other-sku");
+  const wrongSubject = listingBytes(current, 82, {
+    factId: "listing-80",
+    priorVersion,
+    subject: { kind: "SKU", externalSkuId: "other-sku" },
+  });
+  await assert.rejects(
+    stagePage(attester, current, otherSubject, 0, wrongSubject),
+    bounded.conflict,
+  );
+  const correction = listingBytes(current, 82, { factId: "listing-80", priorVersion });
+  await stagePage(attester, current, next, 0, correction);
+  assert.equal(await stageTerminal(attester, current, next, 1, 1), 10000);
+}
+
+async function assertLaterSourcePredecessor(state) {
+  const { attester, current } = state;
+  const child = await stageIdentityManifest(state, 15);
+  const correction = listingBytes(current, 85, {
+    factId: "projected-84",
+    priorVersion: "observed-v1:g:0:e:84",
+  });
+  await stagePage(attester, current, child, 0, correction);
+  assert.equal(await stageTerminal(attester, current, child, 1, 1), 10000);
+  const other = await stageIdentityManifest(state, 20);
+  const competing = listingBytes(current, 86, {
+    factId: "other-projected-84",
+    priorVersion: "observed-v1:g:0:e:84",
+  });
+  await assert.rejects(stagePage(attester, current, other, 0, competing), bounded.conflict);
+  const parent = await stageIdentityManifest(state, 16);
+  await assert.rejects(
+    stagePage(attester, current, parent, 0, listingBytes(current, 84)),
+    bounded.conflict,
+  );
+  const predecessor = listingBytes(current, 84, { factId: "projected-84" });
+  await stagePage(attester, current, parent, 0, predecessor);
+  assert.equal(await stageTerminal(attester, current, parent, 1, 1), 10000);
+}
+
+async function assertSourceBranchUniqueness(state) {
+  const { attester, current } = state;
+  const first = await stageIdentityManifest(state, 17);
+  const root = listingBytes(current, 90);
+  await stagePage(attester, current, first, 0, root);
+  const second = await stageIdentityManifest(state, 18);
+  const priorVersion = "observed-v1:g:0:e:90";
+  const successor = listingBytes(current, 91, { factId: "listing-90", priorVersion });
+  await stagePage(attester, current, second, 0, successor);
+  const fork = await stageIdentityManifest(state, 19);
+  for (const competing of [
+    listingBytes(current, 92, { factId: "listing-90" }),
+    listingBytes(current, 92, { factId: "listing-90", priorVersion }),
+  ]) {
+    await assert.rejects(stagePage(attester, current, fork, 0, competing), bounded.conflict);
+  }
+  await stagePage(attester, current, fork, 0, successor);
+  assert.equal(await stageTerminal(attester, current, fork, 1, 1), 10000);
+}
+
 async function assertGuardScopeLink(state) {
   const insert =
     "INSERT INTO observed_publication.source_manifests " +
@@ -484,6 +584,7 @@ async function assertMeasuredEmpty(state) {
     ["source_manifests", "UPDATE observed_publication.source_manifests SET page_count=2"],
     ["source_pages", "DELETE FROM observed_publication.source_pages"],
     ["source_fact_ids", "DELETE FROM observed_publication.source_fact_ids"],
+    ["source_fact_versions", "DELETE FROM observed_publication.source_fact_versions"],
     ["source_terminals", "TRUNCATE observed_publication.source_terminals CASCADE"],
     ["certificates", "DELETE FROM observed_publication.certificates"],
     ["certificate_pages", "TRUNCATE observed_publication.certificate_pages"],
@@ -598,6 +699,14 @@ function registerRestrictedCases() {
     assertStaging(state));
   test("a fact ID can occur only once across a manifest and a rejected page leaves its ordinal free", () =>
     assertManifestFactIdentity(state));
+  test("the scoped source version rejects changes across cutoffs and permits exact reuse", () =>
+    assertScopedVersionIdentity(state));
+  test("a known source predecessor must match the fact ID and subject", () =>
+    assertKnownSourcePredecessor(state));
+  test("a later source predecessor must match its already staged projected child", () =>
+    assertLaterSourcePredecessor(state));
+  test("the scoped source branch admits only one root and successor for each fact position", () =>
+    assertSourceBranchUniqueness(state));
   test("guard inserts require an existing immutable scope and matching connection subject", () =>
     assertGuardScopeLink(state));
   test("explicit terminal proof attests measured empty and every relation rejects mutation", () =>
