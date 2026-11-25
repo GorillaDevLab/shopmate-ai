@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { readFile, readdir } from "node:fs/promises";
 import process from "node:process";
 import { after, before, test } from "node:test";
@@ -1309,6 +1310,60 @@ async function assertFacadeRpc(state) {
   }
 }
 
+function observeResultTransaction(result) {
+  const events = [];
+  const client = Object.assign(new EventEmitter(), {
+    async query(sql, values) {
+      if (values) {
+        events.push("RPC");
+        return { rows: [{ result }] };
+      }
+      const [operation] = sql.split(" ", 1);
+      if (operation !== "SET") events.push(operation);
+      return { rows: [] };
+    },
+    release(discard) {
+      events.push(["release", discard]);
+    },
+  });
+  const pool = {
+    async connect() {
+      events.push("checkout");
+      return client;
+    },
+  };
+  return { pool, events, client };
+}
+
+async function assertFacadeResponseRollback(state) {
+  const { createObservedPublisher } = await import(
+    "../dist/src/observations/observed-publication.js"
+  );
+  const { ObservedPublicationV1Schema } = await import("@shopmate/contracts");
+  const { request } = await stagePublication(state, "typed-response", [110], { counts: [1, 1] });
+  const publication = JSON.parse(await publish(state.publisher, request));
+  const mismatched = {
+    ...publication,
+    binding: { ...publication.binding, workspaceId: "different-workspace" },
+  };
+  assert.equal(ObservedPublicationV1Schema.safeParse(mismatched).success, true);
+  const oversized = JSON.stringify("界".repeat(400_000));
+  assert.ok(oversized.length < 1024 * 1024);
+  assert.ok(Buffer.byteLength(oversized, "utf8") > 1024 * 1024 + 16 * 1024 + 64);
+
+  for (const [response, code] of [
+    ["{", "SOURCE_UNAVAILABLE"],
+    [JSON.stringify(mismatched), "SOURCE_UNAVAILABLE"],
+    [oversized, "OVERFLOW"],
+  ]) {
+    const { pool, events, client } = observeResultTransaction(response);
+    const adapter = createObservedPublisher({ pool, principalUserId: principal });
+    assert.deepEqual(await adapter.publishObserved(request), typedFailure(code));
+    assert.deepEqual(events, ["checkout", "BEGIN", "RPC", "ROLLBACK", ["release", false]]);
+    assert.equal(client.listenerCount("error"), 0);
+  }
+}
+
 function registerSealCases(state) {
   test("publisher seals multipage exact bytes with linked hashes and measured partial terminal coverage", () =>
     assertCertifiedPublication(state));
@@ -1335,6 +1390,8 @@ function registerSealCases(state) {
     assertStrictFacade(state));
   test("typed facade seals and reads through scoped transactions and bounds database failures", () =>
     assertFacadeRpc(state));
+  test("typed facade rolls back malformed, mismatched and oversized database responses", () =>
+    assertFacadeResponseRollback(state));
 }
 
 function registerRestrictedCases() {
