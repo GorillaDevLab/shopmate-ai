@@ -562,6 +562,333 @@ BEGIN
 END
 $$;
 
+CREATE TYPE observed_publication.request_partition AS (
+  binding JSONB,
+  generation INTEGER,
+  domain TEXT,
+  subject_kind TEXT,
+  subject_id TEXT,
+  period_start TIMESTAMPTZ,
+  period_end TIMESTAMPTZ,
+  grant_id TEXT
+);
+
+CREATE FUNCTION observed_publication.valid_binding(binding_ JSONB) RETURNS BOOLEAN
+LANGUAGE SQL IMMUTABLE STRICT SET search_path=pg_catalog,pg_temp AS $$
+  SELECT public.observed_json_keys(binding_,ARRAY['organizationId','workspaceId','storeId','connectionId','externalStoreId'])
+    AND public.observed_json_id(binding_->'externalStoreId')
+    AND NOT EXISTS (
+      SELECT FROM jsonb_each(CASE WHEN jsonb_typeof(binding_)='object' THEN binding_ ELSE '{}'::jsonb END) AS field(key,value)
+      WHERE key<>'externalStoreId' AND (jsonb_typeof(value)<>'string'
+        OR (value#>>'{}') COLLATE "C" !~ '^[A-Za-z0-9][A-Za-z0-9:_-]{0,127}$')
+    )
+$$;
+
+CREATE FUNCTION observed_publication.validate_principal(principal_ TEXT) RETURNS VOID
+LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+  IF (principal_ COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9:_-]{0,127}$') IS NOT TRUE THEN
+    RAISE EXCEPTION 'Observed scope access denied' USING ERRCODE='42501';
+  END IF;
+END
+$$;
+
+CREATE FUNCTION observed_publication.decode_partition(request_ JSONB, additional_keys_ TEXT[])
+RETURNS observed_publication.request_partition
+LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
+DECLARE partition_ observed_publication.request_partition; subject_ JSONB; window_ JSONB;
+BEGIN
+  IF pg_column_size(request_)>8192 OR octet_length(request_::text)>8192 THEN
+    RAISE EXCEPTION 'Observed source bound exceeded' USING ERRCODE='22003';
+  END IF;
+  IF public.observed_json_keys(request_,ARRAY['binding','generation','domain','subject','window','grantId']||additional_keys_)
+    IS NOT TRUE THEN RAISE EXCEPTION 'Invalid observed source input' USING ERRCODE='22023'; END IF;
+  subject_:=request_->'subject';
+  window_:=request_->'window';
+  partition_.binding:=request_->'binding';
+  partition_.domain:=request_->>'domain';
+  partition_.subject_kind:=subject_->>'kind';
+  partition_.subject_id:=CASE partition_.subject_kind WHEN 'SKU' THEN subject_->>'externalSkuId'
+    WHEN 'CAMPAIGN' THEN subject_->>'externalCampaignId' WHEN 'CONNECTION' THEN subject_->>'connectionId'
+    WHEN 'STORE' THEN '' END;
+  partition_.period_start:=public.observed_json_time(window_->'periodStart');
+  partition_.period_end:=public.observed_json_time(window_->'periodEnd');
+  partition_.grant_id:=request_->>'grantId';
+  IF (observed_publication.valid_binding(partition_.binding)
+    AND public.observed_json_integer(request_->'generation',0,2147483647)
+    AND public.observed_subject_valid(partition_.domain,partition_.subject_kind,partition_.subject_id)
+    AND subject_=observed_publication.subject_json(partition_.subject_kind,partition_.subject_id)
+    AND (partition_.subject_kind<>'CONNECTION' OR partition_.subject_id=partition_.binding->>'connectionId' COLLATE "C")
+    AND public.observed_json_keys(window_,ARRAY['periodStart','periodEnd','timezone','currency'])
+    AND window_->'timezone'='"Asia/Shanghai"'::jsonb AND window_->'currency'='"CNY"'::jsonb
+    AND partition_.period_start<partition_.period_end AND public.observed_json_id(request_->'grantId'))
+    IS NOT TRUE THEN RAISE EXCEPTION 'Invalid observed source input' USING ERRCODE='22023'; END IF;
+  partition_.generation:=public.observed_json_number(request_->'generation')::integer;
+  RETURN partition_;
+END
+$$;
+
+CREATE FUNCTION observed_publication.decode_publish(
+  request_ JSONB, OUT partition observed_publication.request_partition, OUT ordinal BIGINT, OUT cutoff TIMESTAMPTZ
+) RETURNS RECORD
+LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
+DECLARE sequence_ NUMERIC;
+BEGIN
+  partition:=observed_publication.decode_partition(request_,ARRAY['expectedSequence','modelVersion','configHash','through']);
+  sequence_:=public.observed_json_number(request_->'expectedSequence');
+  cutoff:=public.observed_json_time(request_->'through');
+  IF sequence_>9007199254740991 THEN
+    RAISE EXCEPTION 'Observed source bound exceeded' USING ERRCODE='22003';
+  END IF;
+  IF (sequence_>=1 AND trunc(sequence_)=sequence_ AND partition.period_end<=cutoff
+    AND public.observed_json_id(request_->'modelVersion') AND jsonb_typeof(request_->'configHash')='string'
+    AND request_->>'configHash' COLLATE "C" ~ '^[0-9a-f]{64}$') IS NOT TRUE THEN
+    RAISE EXCEPTION 'Invalid observed source input' USING ERRCODE='22023';
+  END IF;
+  ordinal:=sequence_::bigint;
+END
+$$;
+
+CREATE FUNCTION observed_publication.utc_ms(time_ TIMESTAMPTZ) RETURNS TEXT
+LANGUAGE SQL STABLE STRICT SET search_path=pg_catalog,pg_temp AS $$
+  SELECT to_char(time_ AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+$$;
+
+-- V1 hash tuples are UTF-8 PostgreSQL JSONB arrays of strings, integers and null, in the specified order.
+-- Tuples contain no objects; only the persisted JSON result uses object serialization.
+CREATE FUNCTION observed_publication.hash_tuple(fields_ JSONB) RETURNS TEXT
+LANGUAGE SQL IMMUTABLE STRICT SET search_path=pg_catalog,pg_temp AS $$
+  SELECT encode(sha256(convert_to(fields_::text,'UTF8')),'hex')
+$$;
+
+CREATE FUNCTION observed_publication.partition_hash(
+  partition_ observed_publication.request_partition, source_ observed_publication.source_manifests, ordinal_ BIGINT
+) RETURNS TEXT
+LANGUAGE SQL STABLE SET search_path=pg_catalog,pg_temp AS $$
+  SELECT observed_publication.hash_tuple(jsonb_build_array('observed-publication-partition-v1',
+    partition_.binding->>'organizationId',partition_.binding->>'workspaceId',partition_.binding->>'storeId',
+    partition_.binding->>'connectionId',partition_.binding->>'externalStoreId',partition_.generation,
+    source_.domain,source_.subject_kind,source_.subject_id,observed_publication.utc_ms(source_.period_start),
+    observed_publication.utc_ms(source_.period_end),'Asia/Shanghai','CNY',observed_publication.utc_ms(source_.through),
+    source_.model_version,source_.config_hash,source_.producer_version,ordinal_))
+$$;
+
+CREATE FUNCTION observed_publication.existing_ordinal(
+  scope_ UUID, partition_ observed_publication.request_partition, ordinal_ BIGINT,
+  cutoff_ TIMESTAMPTZ, model_ TEXT, config_ TEXT
+) RETURNS BYTEA
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog,pg_temp AS $$
+DECLARE latest_ BIGINT; original_ RECORD;
+BEGIN
+  SELECT c.certificate_bytes,m.through,m.model_version,m.config_hash INTO original_
+  FROM observed_publication.certificates AS c JOIN observed_publication.source_manifests AS m USING (manifest_id)
+  WHERE (c.scope_id,c.domain,c.subject_kind,c.subject_id,c.period_start,c.period_end,c.publication_sequence)
+    =(scope_,partition_.domain,partition_.subject_kind,partition_.subject_id,partition_.period_start,partition_.period_end,ordinal_);
+  IF FOUND THEN
+    IF (original_.through,original_.model_version,original_.config_hash) IS DISTINCT FROM (cutoff_,model_,config_) THEN
+      RAISE EXCEPTION 'Observed source conflict' USING ERRCODE='OP002';
+    END IF;
+    RETURN original_.certificate_bytes;
+  END IF;
+  SELECT max(c.publication_sequence) INTO latest_ FROM observed_publication.certificates AS c
+  WHERE (c.scope_id,c.domain,c.subject_kind,c.subject_id,c.period_start,c.period_end)
+    =(scope_,partition_.domain,partition_.subject_kind,partition_.subject_id,partition_.period_start,partition_.period_end);
+  IF ordinal_<>coalesce(latest_,0)+1 THEN
+    RAISE EXCEPTION 'Observed source conflict' USING ERRCODE='OP002';
+  END IF;
+  RETURN NULL;
+END
+$$;
+
+CREATE FUNCTION observed_publication.resolve_source(
+  scope_ UUID, partition_ observed_publication.request_partition, cutoff_ TIMESTAMPTZ, model_ TEXT, config_ TEXT
+) RETURNS observed_publication.source_manifests
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog,pg_temp AS $$
+DECLARE source_ observed_publication.source_manifests;
+BEGIN
+  SELECT * INTO source_ FROM observed_publication.source_manifests AS m
+  WHERE (m.scope_id,m.domain,m.subject_kind,m.subject_id,m.period_start,m.period_end,m.through)
+    =(scope_,partition_.domain,partition_.subject_kind,partition_.subject_id,partition_.period_start,partition_.period_end,cutoff_);
+  IF NOT FOUND THEN RAISE EXCEPTION 'Observed source unavailable' USING ERRCODE='OP001'; END IF;
+  IF (source_.model_version,source_.config_hash) IS DISTINCT FROM (model_,config_) THEN
+    RAISE EXCEPTION 'Observed source version mismatch' USING ERRCODE='OP003';
+  END IF;
+  IF EXISTS (SELECT FROM observed_publication.certificates AS c WHERE c.manifest_id=source_.manifest_id) THEN
+    RAISE EXCEPTION 'Observed source conflict' USING ERRCODE='OP002';
+  END IF;
+  RETURN source_;
+END
+$$;
+
+CREATE FUNCTION observed_publication.check_source_page(
+  source_ observed_publication.source_manifests, page_ observed_publication.source_pages,
+  expected_index_ INTEGER, prior_sequence_ BIGINT
+) RETURNS VOID
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog,pg_temp AS $$
+DECLARE inspected_ RECORD;
+BEGIN
+  SELECT * INTO inspected_ FROM observed_publication.inspect_source_page(source_,page_.records_bytes);
+  IF (page_.record_count,page_.first_sequence,page_.last_sequence)
+        IS DISTINCT FROM (inspected_.record_count,inspected_.first_sequence,inspected_.last_sequence)
+    OR page_.records_hash<>encode(sha256(page_.records_bytes),'hex')
+    OR page_.page_index<>expected_index_ OR page_.page_index>=source_.page_count
+    OR (page_.record_count=0 AND source_.page_count<>1)
+    OR (prior_sequence_ IS NOT NULL AND prior_sequence_>=page_.first_sequence)
+    OR EXISTS (
+      SELECT FROM unnest(inspected_.fact_ids) AS actual(id)
+      LEFT JOIN observed_publication.source_fact_ids AS f ON (f.manifest_id,f.fact_id)=(source_.manifest_id,actual.id)
+      WHERE f.page_index IS DISTINCT FROM page_.page_index
+    )
+    OR EXISTS (
+      SELECT FROM jsonb_to_recordset(inspected_.versions) AS actual(sequence BIGINT,fact_hash TEXT)
+      LEFT JOIN observed_publication.source_fact_versions AS v
+        ON (v.scope_id,v.domain,v.sequence)=(source_.scope_id,source_.domain,actual.sequence)
+      WHERE v.fact_hash IS DISTINCT FROM actual.fact_hash
+    )
+  THEN RAISE EXCEPTION 'Observed source conflict' USING ERRCODE='OP002'; END IF;
+END
+$$;
+
+CREATE FUNCTION observed_publication.page_metadata(
+  partition_hash_ TEXT, page_ observed_publication.source_pages, previous_hash_ TEXT, eligible_ BIGINT, covered_ BIGINT
+) RETURNS JSONB
+LANGUAGE SQL IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
+  SELECT jsonb_build_object('pageId','opp-'||hash_,'pageIndex',page_.page_index,'pageHash',hash_,
+    'priorPageHash',previous_hash_,'expectedCursor','opc-'||previous_hash_,
+    'nextCursor',CASE WHEN eligible_ IS NULL THEN 'opc-'||hash_ END,
+    'terminalCoverage',CASE WHEN eligible_ IS NOT NULL THEN jsonb_build_object('coverageBasisPoints',bps_) END)
+  FROM (SELECT observed_publication.coverage_bps(eligible_,covered_) AS bps_) AS coverage
+  CROSS JOIN LATERAL (SELECT observed_publication.hash_tuple(jsonb_build_array('observed-publication-page-v1',
+    partition_hash_,page_.page_index,previous_hash_,page_.records_hash,page_.record_count,eligible_,covered_,bps_)) AS hash_) AS digest
+$$;
+
+CREATE FUNCTION observed_publication.certify_pages(
+  source_ observed_publication.source_manifests, partition_hash_ TEXT,
+  OUT record_count INTEGER, OUT chain_hash TEXT, OUT pages JSONB[]
+) RETURNS RECORD
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog,pg_temp AS $$
+DECLARE terminal_ observed_publication.source_terminals; page_ observed_publication.source_pages;
+  index_ INTEGER:=0; last_sequence_ BIGINT; final_ BOOLEAN; metadata_ JSONB;
+BEGIN
+  SELECT * INTO terminal_ FROM observed_publication.source_terminals AS t WHERE t.manifest_id=source_.manifest_id;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Observed source unavailable' USING ERRCODE='OP001'; END IF;
+  record_count:=0;
+  pages:=ARRAY[]::jsonb[];
+  FOR page_ IN SELECT * FROM observed_publication.source_pages AS p
+    WHERE p.manifest_id=source_.manifest_id ORDER BY p.page_index
+  LOOP
+    PERFORM observed_publication.check_source_page(source_,page_,index_,last_sequence_);
+    final_:=index_=source_.page_count-1;
+    metadata_:=observed_publication.page_metadata(partition_hash_,page_,chain_hash,
+      CASE WHEN final_ THEN terminal_.eligible_count END,CASE WHEN final_ THEN terminal_.covered_count END);
+    pages:=array_append(pages,metadata_);
+    chain_hash:=metadata_->>'pageHash';
+    last_sequence_:=page_.last_sequence;
+    record_count:=record_count+page_.record_count;
+    index_:=index_+1;
+  END LOOP;
+  IF index_<>source_.page_count OR (terminal_.eligible_count=0 AND record_count<>0) OR record_count<>(
+    SELECT count(*) FROM observed_publication.source_fact_ids AS f WHERE f.manifest_id=source_.manifest_id
+  ) THEN RAISE EXCEPTION 'Observed source conflict' USING ERRCODE='OP002'; END IF;
+END
+$$;
+
+CREATE FUNCTION observed_publication.store_certificate(
+  source_ observed_publication.source_manifests, partition_ observed_publication.request_partition,
+  ordinal_ BIGINT, partition_hash_ TEXT, record_count_ INTEGER, chain_hash_ TEXT, pages_ JSONB[],
+  available_ TIMESTAMPTZ, clock_revision_ INTEGER
+) RETURNS TEXT
+LANGUAGE plpgsql VOLATILE SET search_path=pg_catalog,pg_temp AS $$
+DECLARE recorded_ TEXT; available_text_ TEXT; hash_ TEXT; certificate_ TEXT;
+BEGIN
+  recorded_:=observed_publication.utc_ms(clock_timestamp());
+  available_text_:=observed_publication.utc_ms(available_);
+  hash_:=observed_publication.hash_tuple(jsonb_build_array('observed-publication-certificate-v1',
+    partition_hash_,source_.page_count,record_count_,chain_hash_,available_text_,clock_revision_,recorded_));
+  certificate_:=jsonb_build_object('binding',partition_.binding,'generation',partition_.generation,
+    'domain',source_.domain,'subject',observed_publication.subject_json(source_.subject_kind,source_.subject_id),
+    'window',jsonb_build_object('periodStart',observed_publication.utc_ms(source_.period_start),
+      'periodEnd',observed_publication.utc_ms(source_.period_end),'timezone','Asia/Shanghai','currency','CNY'),
+    'publicationId','op-'||hash_,'publicationHash',hash_,'modelVersion',source_.model_version,
+    'configHash',source_.config_hash,'producerVersion',source_.producer_version,'through',observed_publication.utc_ms(source_.through),
+    'clockRevision',clock_revision_,'publicationSequence',ordinal_,'pageCount',source_.page_count,'recordCount',record_count_,
+    'chainHash',chain_hash_,'availableAt',available_text_,'recordedAt',recorded_)::text;
+  INSERT INTO observed_publication.certificates
+    (manifest_id,scope_id,domain,subject_kind,subject_id,period_start,period_end,
+      publication_sequence,publication_id,publication_hash,certificate_bytes)
+  VALUES (source_.manifest_id,source_.scope_id,source_.domain,source_.subject_kind,source_.subject_id,
+    source_.period_start,source_.period_end,ordinal_,'op-'||hash_,hash_,convert_to(certificate_,'UTF8'));
+  INSERT INTO observed_publication.certificate_pages (manifest_id,page_index,page_metadata_bytes)
+    SELECT source_.manifest_id,(position_-1)::integer,convert_to(metadata_::text,'UTF8')
+    FROM unnest(pages_) WITH ORDINALITY AS pages(metadata_,position_);
+  RETURN certificate_;
+END
+$$;
+
+CREATE FUNCTION observed_publication.publish(request_ JSONB, principal_ TEXT) RETURNS TEXT
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+DECLARE decoded_ RECORD; partition_ observed_publication.request_partition; auth_ RECORD; original_ BYTEA; pin_ RECORD;
+  source_ observed_publication.source_manifests; partition_hash_ TEXT; verified_ RECORD; certificate_ TEXT;
+  model_ TEXT:=request_->>'modelVersion'; config_ TEXT:=request_->>'configHash';
+BEGIN
+  PERFORM observed_publication.validate_principal(principal_);
+  SELECT * INTO decoded_ FROM observed_publication.decode_publish(request_);
+  partition_:=decoded_.partition;
+  SELECT * INTO auth_ FROM observed_publication.lock_authority(partition_.binding,partition_.generation,principal_,
+    'PUBLISH',partition_.domain,partition_.grant_id);
+  original_:=observed_publication.existing_ordinal(auth_.scope_id,partition_,decoded_.ordinal,decoded_.cutoff,model_,config_);
+  IF original_ IS NOT NULL THEN
+    PERFORM observed_publication.recheck_authority(auth_.scope_id,principal_,'PUBLISH',partition_.domain,partition_.grant_id);
+    RETURN convert_from(original_,'UTF8');
+  END IF;
+  SELECT * INTO pin_ FROM observed_publication.runtime_pin(auth_.scope_id,auth_.session_id);
+  IF (model_,config_) IS DISTINCT FROM ('mock-business-observed-v1'::text,pin_.config_hash) THEN
+    RAISE EXCEPTION 'Observed source version mismatch' USING ERRCODE='OP003';
+  END IF;
+  IF decoded_.cutoff>pin_.available_at THEN
+    RAISE EXCEPTION 'Invalid observed source input' USING ERRCODE='22023';
+  END IF;
+  source_:=observed_publication.resolve_source(auth_.scope_id,partition_,decoded_.cutoff,model_,config_);
+  partition_hash_:=observed_publication.partition_hash(partition_,source_,decoded_.ordinal);
+  SELECT * INTO verified_ FROM observed_publication.certify_pages(source_,partition_hash_);
+  PERFORM observed_publication.recheck_authority(auth_.scope_id,principal_,'PUBLISH',partition_.domain,partition_.grant_id);
+  certificate_:=observed_publication.store_certificate(source_,partition_,decoded_.ordinal,partition_hash_,
+    verified_.record_count,verified_.chain_hash,verified_.pages,pin_.available_at,pin_.clock_revision);
+  PERFORM observed_publication.recheck_authority(auth_.scope_id,principal_,'PUBLISH',partition_.domain,partition_.grant_id);
+  RETURN certificate_;
+END
+$$;
+
+CREATE FUNCTION observed_publication.read_page(request_ JSONB, principal_ TEXT) RETURNS TEXT
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+DECLARE partition_ observed_publication.request_partition; capability_ TEXT; auth_ RECORD; text_ TEXT;
+BEGIN
+  PERFORM observed_publication.validate_principal(principal_);
+  partition_:=observed_publication.decode_partition(request_,ARRAY['publicationId','publicationHash','pageIndex']);
+  IF (public.observed_json_id(request_->'publicationId') AND jsonb_typeof(request_->'publicationHash')='string'
+    AND request_->>'publicationHash' COLLATE "C" ~ '^[0-9a-f]{64}$'
+    AND public.observed_json_integer(request_->'pageIndex',0,4095)) IS NOT TRUE THEN
+    RAISE EXCEPTION 'Invalid observed source input' USING ERRCODE='22023';
+  END IF;
+  capability_:=CASE WHEN observed_publication.login_separate('PUBLISH') THEN 'PUBLISH' ELSE 'CONSUME' END;
+  SELECT * INTO auth_ FROM observed_publication.lock_authority(partition_.binding,partition_.generation,principal_,
+    capability_,partition_.domain,partition_.grant_id);
+  -- Strip only the outer metadata braces so nested terminal coverage and source bytes survive.
+  SELECT '{"publication":'||convert_from(c.certificate_bytes,'UTF8')||','||
+    left(substr(convert_from(p.page_metadata_bytes,'UTF8'),2),-1)||',"records":'||convert_from(s.records_bytes,'UTF8')||'}'
+  INTO text_ FROM observed_publication.certificates AS c
+  JOIN observed_publication.certificate_pages AS p USING (manifest_id)
+  JOIN observed_publication.source_pages AS s USING (manifest_id,page_index)
+  WHERE (c.scope_id,c.domain,c.subject_kind,c.subject_id,c.period_start,c.period_end,c.publication_id,c.publication_hash)
+    =(auth_.scope_id,partition_.domain,partition_.subject_kind,partition_.subject_id,partition_.period_start,
+      partition_.period_end,request_->>'publicationId',request_->>'publicationHash')
+    AND p.page_index=public.observed_json_number(request_->'pageIndex')::integer;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Observed publication not found' USING ERRCODE='OP004'; END IF;
+  PERFORM observed_publication.recheck_authority(auth_.scope_id,principal_,capability_,partition_.domain,partition_.grant_id);
+  RETURN text_;
+END
+$$;
+
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA observed_publication FROM PUBLIC,shopmate_observed_publisher,
   shopmate_observed_consumer,shopmate_observed_reader,shopmate_observed_definition_provisioner,
   shopmate_observed_source_attester;
@@ -576,5 +903,14 @@ ALTER FUNCTION
   OWNER TO shopmate_observed_guard;
 ALTER FUNCTION observed_publication.stage_page(UUID,TEXT,TEXT,INTEGER,BYTEA) OWNER TO shopmate_observed_guard;
 ALTER FUNCTION observed_publication.stage_terminal(UUID,TEXT,TEXT,BIGINT,BIGINT) OWNER TO shopmate_observed_guard;
+
+REVOKE ALL ON TYPE observed_publication.request_partition FROM PUBLIC;
+GRANT USAGE ON TYPE observed_publication.request_partition TO shopmate_observed_guard;
+GRANT USAGE ON SCHEMA observed_publication TO shopmate_observed_publisher,shopmate_observed_consumer;
+GRANT EXECUTE ON FUNCTION observed_publication.publish(JSONB,TEXT) TO shopmate_observed_publisher;
+GRANT EXECUTE ON FUNCTION observed_publication.read_page(JSONB,TEXT)
+  TO shopmate_observed_publisher,shopmate_observed_consumer;
+ALTER FUNCTION observed_publication.publish(JSONB,TEXT) OWNER TO shopmate_observed_guard;
+ALTER FUNCTION observed_publication.read_page(JSONB,TEXT) OWNER TO shopmate_observed_guard;
 
 COMMIT;

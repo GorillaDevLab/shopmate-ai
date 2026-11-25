@@ -647,16 +647,16 @@ async function assertRevocationFirst(state) {
   }
 }
 
-async function waitForRevocation(state) {
+async function waitForGrantBlocker(state, pid) {
   const deadline = Date.now() + 4000;
   while (Date.now() < deadline) {
     const result = await state.owner.query("SELECT pg_blocking_pids($1) AS blockers", [
       state.admin.processID,
     ]);
-    if (result.rows[0].blockers.includes(state.attester.processID)) return;
+    if (result.rows[0].blockers.includes(pid)) return;
     await delay(20);
   }
-  assert.fail("expected the staged source write to hold the grant lock");
+  assert.fail("expected the observed operation to hold the grant lock");
 }
 
 async function assertStagingFirst(state) {
@@ -667,7 +667,7 @@ async function assertStagingFirst(state) {
   try {
     const manifest = await stageManifest(state.attester, context, request);
     revocation = outcome(setGrantActive(state, false));
-    await waitForRevocation(state);
+    await waitForGrantBlocker(state, state.attester.processID);
     await state.attester.query("COMMIT");
     assert.ifError((await revocation).error);
     const stored = await state.admin.query(
@@ -681,6 +681,547 @@ async function assertStagingFirst(state) {
     await revocation;
     await setGrantActive(state, true);
   }
+}
+
+const clockAfter = "2026-01-06T00:00:00.000Z";
+const wrongHash = "0".repeat(64);
+const publicationMissing = { code: "OP004", message: "Observed publication not found" };
+const exceeded = { code: "22003", message: "Observed source bound exceeded" };
+
+function publicationRequest(context, subject, overrides = {}) {
+  return {
+    binding: context.binding,
+    generation: context.scope.generation,
+    domain: "LISTING",
+    subject: { kind: "SKU", externalSkuId: subject },
+    window: {
+      periodStart: windowStart,
+      periodEnd: windowEnd,
+      timezone: "Asia/Shanghai",
+      currency: "CNY",
+    },
+    grantId: context.publisherGrant,
+    modelVersion: model,
+    configHash: context.configHash,
+    through: clockNow,
+    expectedSequence: 1,
+    ...overrides,
+  };
+}
+
+function pageRequest(publication, grantId, pageIndex) {
+  const { binding, generation, domain, subject, window, publicationId, publicationHash } =
+    publication;
+  return {
+    binding,
+    generation,
+    domain,
+    subject,
+    window,
+    publicationId,
+    publicationHash,
+    grantId,
+    pageIndex,
+  };
+}
+
+async function publish(client, request, user = principal) {
+  const result = await client.query(
+    "SELECT observed_publication.publish($1::jsonb,$2::text) AS result",
+    [request, user],
+  );
+  return result.rows[0].result;
+}
+
+async function readPage(client, request, user = principal) {
+  const result = await client.query(
+    "SELECT observed_publication.read_page($1::jsonb,$2::text) AS result",
+    [request, user],
+  );
+  return result.rows[0].result;
+}
+
+async function stagePublication(state, label, sequences, { through = clockNow, counts } = {}) {
+  const context = state.current;
+  const request = publicationRequest(context, label, { through });
+  const manifest = await stageManifest(state.attester, context, {
+    subject: label,
+    through,
+    pages: sequences.length || 1,
+  });
+  const bytes = sequences.map((sequence) =>
+    listingBytes(context, sequence, { subject: request.subject }),
+  );
+  if (!bytes.length) bytes.push("[  ]");
+  for (const [index, body] of bytes.entries()) {
+    await stagePage(state.attester, context, manifest, index, body);
+  }
+  if (counts) await stageTerminal(state.attester, context, manifest, ...counts);
+  return { request, manifest, bytes };
+}
+
+function digest(bytes) {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function hashTuple(...fields) {
+  return digest("[" + fields.map((field) => JSON.stringify(field)).join(", ") + "]");
+}
+
+function partitionHash(publication) {
+  const { binding, generation, domain, subject, window } = publication;
+  return hashTuple(
+    "observed-publication-partition-v1",
+    binding.organizationId,
+    binding.workspaceId,
+    binding.storeId,
+    binding.connectionId,
+    binding.externalStoreId,
+    generation,
+    domain,
+    subject.kind,
+    subject.externalSkuId,
+    window.periodStart,
+    window.periodEnd,
+    window.timezone,
+    window.currency,
+    publication.through,
+    publication.modelVersion,
+    publication.configHash,
+    publication.producerVersion,
+    publication.publicationSequence,
+  );
+}
+
+function assertCertificateHash(publication) {
+  const hash = hashTuple(
+    "observed-publication-certificate-v1",
+    partitionHash(publication),
+    publication.pageCount,
+    publication.recordCount,
+    publication.chainHash,
+    publication.availableAt,
+    publication.clockRevision,
+    publication.recordedAt,
+  );
+  assert.equal(publication.publicationHash, hash);
+  assert.equal(publication.publicationId, "op-" + hash);
+}
+
+function assertPageHashes(publication, first, last, bytes) {
+  const partition = partitionHash(publication);
+  const firstHash = hashTuple(
+    "observed-publication-page-v1",
+    partition,
+    0,
+    null,
+    digest(bytes[0]),
+    1,
+    null,
+    null,
+    null,
+  );
+  const lastHash = hashTuple(
+    "observed-publication-page-v1",
+    partition,
+    1,
+    firstHash,
+    digest(bytes[1]),
+    1,
+    3,
+    2,
+    6666,
+  );
+  assert.equal(first.pageHash, firstHash);
+  assert.equal(first.pageId, "opp-" + firstHash);
+  assert.equal(last.pageHash, lastHash);
+  assert.equal(last.pageId, "opp-" + lastHash);
+  assert.equal(publication.chainHash, lastHash);
+}
+
+async function certifiedPages(state, bytes, publication) {
+  const requests = bytes.map((_, index) =>
+    pageRequest(publication, state.current.consumerGrant, index),
+  );
+  const originals = await Promise.all(requests.map((request) => readPage(state.consumer, request)));
+  for (const [index, original] of originals.entries()) {
+    assert.ok(original.endsWith(',"records":' + bytes[index] + "}"));
+    assert.equal(await readPage(state.consumer, requests[index]), original);
+    assert.deepEqual(JSON.parse(original).records, JSON.parse(bytes[index]));
+    assert.deepEqual(JSON.parse(original).publication, publication);
+  }
+  const [first, last] = originals.map((text) => JSON.parse(text));
+  assert.equal(first.priorPageHash, null);
+  assert.equal(first.expectedCursor, null);
+  assert.equal(first.terminalCoverage, null);
+  assert.equal(first.nextCursor, "opc-" + first.pageHash);
+  assert.equal(last.priorPageHash, first.pageHash);
+  assert.equal(last.expectedCursor, first.nextCursor);
+  assert.equal(last.nextCursor, null);
+  assert.deepEqual(last.terminalCoverage, { coverageBasisPoints: 6666 });
+  assertPageHashes(publication, first, last, bytes);
+}
+
+function assertCertificateFields(request, publication) {
+  const { binding, domain, generation, window, subject, through, modelVersion, configHash } =
+    request;
+  assert.deepEqual(
+    { binding, domain, generation, window, subject, through, modelVersion, configHash },
+    Object.fromEntries(
+      [
+        "binding",
+        "domain",
+        "generation",
+        "window",
+        "subject",
+        "through",
+        "modelVersion",
+        "configHash",
+      ].map((key) => [key, publication[key]]),
+    ),
+  );
+  assert.equal(publication.availableAt, clockNow);
+  assert.equal(publication.clockRevision, 1);
+  assert.equal(publication.publicationSequence, 1);
+  assert.equal(publication.producerVersion, "causal-listing-v1");
+  assert.equal(publication.pageCount, 2);
+  assert.equal(publication.recordCount, 2);
+}
+
+async function assertCertifiedPublication(state) {
+  const { request, manifest, bytes } = await stagePublication(state, "sealed-partial", [100, 101], {
+    counts: [3, 2],
+  });
+  const beforeSeal = Date.now();
+  const original = await publish(state.publisher, request);
+  const publication = JSON.parse(original);
+  assertCertificateFields(request, publication);
+  assert.ok(Date.parse(publication.recordedAt) >= beforeSeal - 100);
+  assert.ok(Date.parse(publication.recordedAt) <= Date.now() + 100);
+  const stored = await state.admin.query(
+    "SELECT certificate_bytes FROM observed_publication.certificates WHERE manifest_id=$1",
+    [manifest],
+  );
+  assert.deepEqual(stored.rows[0].certificate_bytes, Buffer.from(original));
+  assertCertificateHash(publication);
+  await certifiedPages(state, bytes, publication);
+  state.certified = { request, original, publication };
+}
+
+async function assertExplicitEmpty(state) {
+  const { request, bytes } = await stagePublication(state, "sealed-empty", [], { counts: [0, 0] });
+  const publication = JSON.parse(await publish(state.publisher, request));
+  const text = await readPage(
+    state.consumer,
+    pageRequest(publication, state.current.consumerGrant, 0),
+  );
+  const page = JSON.parse(text);
+  assert.equal(publication.recordCount, 0);
+  assert.equal(publication.pageCount, 1);
+  assert.equal(page.priorPageHash, null);
+  assert.equal(page.nextCursor, null);
+  assert.deepEqual(page.records, []);
+  assert.deepEqual(page.terminalCoverage, { coverageBasisPoints: 10000 });
+  assert.ok(text.endsWith(',"records":' + bytes[0] + "}"));
+  await assert.rejects(
+    publish(state.publisher, publicationRequest(state.current, "absent-source")),
+    bounded.unavailable,
+  );
+  const missingTerminal = await stagePublication(state, "no-terminal", [102]);
+  await assert.rejects(publish(state.publisher, missingTerminal.request), bounded.unavailable);
+}
+
+async function assertRecheckedSource(state) {
+  const { request, manifest } = await stagePublication(state, "invalid-stored-stats", [108], {
+    counts: [1, 1],
+  });
+  const before = await certificateGraph(state);
+  // Model corrupted persisted metadata with the isolated owner; runtime roles cannot update it.
+  await state.admin.query("BEGIN");
+  try {
+    await state.admin.query("SET LOCAL session_replication_role=replica");
+    const updated = await state.admin.query(
+      "UPDATE observed_publication.source_pages SET record_count=2 WHERE manifest_id=$1",
+      [manifest],
+    );
+    assert.equal(updated.rowCount, 1);
+    await state.admin.query("COMMIT");
+  } finally {
+    await state.admin.query("ROLLBACK");
+  }
+  await assert.rejects(publish(state.publisher, request), bounded.conflict);
+  assert.deepEqual(await certificateGraph(state), before);
+}
+
+async function assertPublicationInputs(state) {
+  const request = publicationRequest(state.current, "no-source-inputs");
+  for (const patch of [
+    { coverageBasisPoints: 10000 },
+    { expectedSequence: "1" },
+    { expectedSequence: 1.01 },
+    { subject: { ...request.subject, oracle: "forged" } },
+    { window: { ...request.window, currency: "USD" } },
+    { through: "2026-01-03T00:00:00Z" },
+    { through: "2026-02-30T00:00:00.000Z" },
+  ]) {
+    await assert.rejects(publish(state.publisher, { ...request, ...patch }), bounded.invalid);
+  }
+  await assert.rejects(
+    publish(state.publisher, { ...request, expectedSequence: 9007199254740992 }),
+    exceeded,
+  );
+  await assert.rejects(
+    publish(state.publisher, { ...request, oversized: "x".repeat(9000) }),
+    exceeded,
+  );
+  await assert.rejects(
+    publish(state.publisher, { ...request, through: clockAfter }),
+    bounded.invalid,
+  );
+  await assert.rejects(
+    publish(state.publisher, { ...request, configHash: wrongHash }),
+    bounded.version,
+  );
+  await assert.rejects(
+    publish(state.publisher, { ...request, modelVersion: "old-model" }),
+    bounded.version,
+  );
+}
+
+async function assertPublicationAuthority(state) {
+  const {
+    current: context,
+    certified: { request },
+  } = state;
+  for (const patch of [
+    { domain: "PRICE" },
+    { generation: 1 },
+    { binding: { ...request.binding, externalStoreId: "foreign-store" } },
+    { grantId: context.consumerGrant },
+    { grantId: randomUUID() },
+  ]) {
+    await assert.rejects(publish(state.publisher, { ...request, ...patch }), bounded.denied);
+  }
+  await assert.rejects(publish(state.publisher, request, "source-worker"), bounded.denied);
+  await assert.rejects(publish(state.consumer, { ...request, grantId: context.consumerGrant }), {
+    code: "42501",
+  });
+  await assert.rejects(publish(state.attester, { ...request, grantId: context.grant }), {
+    code: "42501",
+  });
+}
+
+async function assertReadAuthority(state) {
+  const {
+    current: context,
+    certified: { publication },
+  } = state;
+  const read = pageRequest(publication, context.consumerGrant, 0);
+  await assert.rejects(
+    readPage(state.consumer, { ...read, grantId: context.publisherGrant }),
+    bounded.denied,
+  );
+  await assert.rejects(readPage(state.consumer, { ...read, domain: "PRICE" }), bounded.denied);
+  await assert.rejects(readPage(state.consumer, { ...read, generation: 1 }), bounded.denied);
+  await assert.rejects(
+    readPage(state.consumer, { ...read, publicationHash: wrongHash }),
+    publicationMissing,
+  );
+  await assert.rejects(
+    readPage(state.consumer, { ...read, subject: { kind: "SKU", externalSkuId: "different" } }),
+    publicationMissing,
+  );
+  await assert.rejects(readPage(state.consumer, { ...read, pageIndex: 2 }), publicationMissing);
+  await assert.rejects(readPage(state.consumer, { ...read, pageIndex: 4096 }), bounded.invalid);
+  await assert.rejects(readPage(state.attester, { ...read, grantId: context.grant }), {
+    code: "42501",
+  });
+  const fromPublisher = { ...read, grantId: context.publisherGrant };
+  assert.equal(
+    await readPage(state.publisher, fromPublisher),
+    await readPage(state.consumer, read),
+  );
+}
+
+async function assertPublicationOrdinals(state) {
+  const { request, original, publication } = state.certified;
+  await assert.rejects(
+    publish(state.publisher, { ...request, expectedSequence: 3 }),
+    bounded.conflict,
+  );
+  await assert.rejects(
+    publish(state.publisher, { ...request, expectedSequence: 2 }),
+    bounded.conflict,
+  );
+  await assert.rejects(
+    publish(state.publisher, { ...request, through: windowEnd }),
+    bounded.conflict,
+  );
+  await assert.rejects(
+    publish(state.publisher, { ...request, configHash: wrongHash }),
+    bounded.conflict,
+  );
+  const update = await operatorControl(
+    state.control,
+    'UPDATE demo."DemoCommerceSession" SET "clockNow"=$2,"clockRevision"=2,revision=revision+1 WHERE id=$1',
+    [state.current.scope.sessionId, clockAfter],
+    state.current.scope,
+  );
+  assert.equal(update.rowCount, 1);
+  const fresh = await connect(state, loginUrl(state.url, publisherLogin));
+  assert.equal(await publish(fresh, request), original);
+  const newer = await stagePublication(state, "sealed-partial", [103], {
+    through: clockAfter,
+    counts: [1, 1],
+  });
+  const second = JSON.parse(await publish(fresh, { ...newer.request, expectedSequence: 2 }));
+  assert.equal(second.publicationSequence, 2);
+  assert.equal(second.availableAt, clockAfter);
+  assert.equal(second.clockRevision, 2);
+  assert.notEqual(second.publicationHash, publication.publicationHash);
+  assert.equal(await publish(fresh, request), original);
+}
+
+async function certificateGraph(state) {
+  const { rows } = await state.admin.query(
+    "SELECT (SELECT count(*)::integer FROM observed_publication.certificates) AS certificates, (SELECT count(*)::integer FROM observed_publication.certificate_pages) AS pages",
+  );
+  return [rows[0].certificates, rows[0].pages];
+}
+
+async function assertDuplicatePublication(state) {
+  const { request } = await stagePublication(state, "seal-duplicate", [104], { counts: [1, 1] });
+  const other = await connect(state, loginUrl(state.url, publisherLogin));
+  const before = await certificateGraph(state);
+  await state.publisher.query("BEGIN");
+  let pending;
+  try {
+    const original = await publish(state.publisher, request);
+    pending = outcome(publish(other, request));
+    await waitLock(state.admin, CONTROL, false, other.processID);
+    await state.publisher.query("COMMIT");
+    assert.equal((await pending).result, original);
+    assert.deepEqual(
+      await certificateGraph(state),
+      before.map((count) => count + 1),
+    );
+  } finally {
+    await state.publisher.query("ROLLBACK");
+    await pending;
+  }
+}
+
+function setCapabilityGrant(state, id, active) {
+  return state.admin.query(
+    'UPDATE public.observed_principal_grants SET active=$2 WHERE "grantId"=$1',
+    [id, active],
+  );
+}
+
+async function assertPublicationRevokedFirst(state) {
+  const { request } = await stagePublication(state, "seal-revoked", [105], { counts: [1, 1] });
+  const before = await certificateGraph(state);
+  await beginControl(state.control, state.current.scope.sessionId);
+  const pending = outcome(publish(state.publisher, request));
+  try {
+    await waitLock(state.admin, CONTROL, false, state.publisher.processID);
+    await setCapabilityGrant(state, request.grantId, false);
+    await state.control.query("COMMIT");
+    assert.equal((await pending).error?.code, "42501");
+    assert.deepEqual(await certificateGraph(state), before);
+  } finally {
+    await state.control.query("ROLLBACK");
+    await pending;
+    await setCapabilityGrant(state, request.grantId, true);
+  }
+}
+
+async function assertPublicationCommitsFirst(state) {
+  const { request } = await stagePublication(state, "seal-before-revocation", [106], {
+    counts: [1, 1],
+  });
+  const before = await certificateGraph(state);
+  let revocation;
+  await state.publisher.query("BEGIN");
+  try {
+    const original = await publish(state.publisher, request);
+    assert.ok(original);
+    revocation = outcome(setCapabilityGrant(state, request.grantId, false));
+    await waitForGrantBlocker(state, state.publisher.processID);
+    await state.publisher.query("COMMIT");
+    assert.ifError((await revocation).error);
+    assert.deepEqual(
+      await certificateGraph(state),
+      before.map((count) => count + 1),
+    );
+    await assert.rejects(publish(state.publisher, request), bounded.denied);
+  } finally {
+    await state.publisher.query("ROLLBACK");
+    await revocation;
+    await setCapabilityGrant(state, request.grantId, true);
+  }
+}
+
+async function setExpiry(state, id, duration) {
+  const result = await state.admin.query(
+    'UPDATE public.observed_principal_grants SET "expiresAt"=clock_timestamp()+$2::interval WHERE "grantId"=$1 RETURNING "expiresAt"',
+    [id, duration],
+  );
+  return result.rows[0].expiresAt.getTime();
+}
+
+async function assertDeniedAfterExpiry(state, client, grantId, operation) {
+  await beginControl(state.control, state.current.scope.sessionId);
+  const expiry = await setExpiry(state, grantId, "2 seconds");
+  const pending = outcome(operation());
+  try {
+    await waitLock(state.admin, CONTROL, false, client.processID);
+    assert.ok(expiry > Date.now());
+    await delay(Math.max(0, expiry - Date.now()) + 50);
+    await state.control.query("COMMIT");
+    assert.equal((await pending).error?.code, "42501");
+  } finally {
+    await state.control.query("ROLLBACK");
+    await pending;
+    await setExpiry(state, grantId, "1 hour");
+  }
+}
+
+async function assertPublicationExpiry(state) {
+  const { request } = await stagePublication(state, "seal-expiry", [107], { counts: [1, 1] });
+  const before = await certificateGraph(state);
+  await assertDeniedAfterExpiry(state, state.publisher, request.grantId, () =>
+    publish(state.publisher, request),
+  );
+  assert.deepEqual(await certificateGraph(state), before);
+  const read = pageRequest(state.certified.publication, state.current.consumerGrant, 0);
+  await assertDeniedAfterExpiry(state, state.consumer, read.grantId, () =>
+    readPage(state.consumer, read),
+  );
+}
+
+function registerSealCases(state) {
+  test("publisher seals multipage exact bytes with linked hashes and measured partial terminal coverage", () =>
+    assertCertifiedPublication(state));
+  test("measured empty requires its own terminal witness", () => assertExplicitEmpty(state));
+  test("sealing rechecks persisted page metrics against its admitted source bytes", () =>
+    assertRecheckedSource(state));
+  test("direct publish rejects malformed, excessive, future or version-mismatched input", () =>
+    assertPublicationInputs(state));
+  test("publish requires a distinct live scoped grant with matching identity", () =>
+    assertPublicationAuthority(state));
+  test("read requires a live scoped grant and exact sealed page identity", () =>
+    assertReadAuthority(state));
+  test("publication ordinals reject gaps and forks and replay the original certified bytes after clock advance", () =>
+    assertPublicationOrdinals(state));
+  test("concurrent exact duplicate seals return one committed original publication", () =>
+    assertDuplicatePublication(state));
+  test("revocation committing before the grant lock denies a pending seal", () =>
+    assertPublicationRevokedFirst(state));
+  test("a sealed publication commits before revocation releases its conflicting grant lock", () =>
+    assertPublicationCommitsFirst(state));
+  test("expired publisher and consumer grants deny after the source-control wait", () =>
+    assertPublicationExpiry(state));
 }
 
 function registerRestrictedCases() {
@@ -717,6 +1258,7 @@ function registerRestrictedCases() {
     assertRevocationFirst(state));
   test("source staging commits before a revocation blocked on its grant lock", () =>
     assertStagingFirst(state));
+  registerSealCases(state);
 }
 
 if (process.argv.includes("--restricted-observed-publication")) registerRestrictedCases();
