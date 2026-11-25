@@ -289,6 +289,7 @@ async function assertPrivate(state) {
   const relations = [
     "source_manifests",
     "source_pages",
+    "source_fact_ids",
     "source_terminals",
     "certificates",
     "certificate_pages",
@@ -402,6 +403,46 @@ async function assertStaging(state) {
   assert.deepEqual(stored.rows[0].records_bytes, Buffer.from(original));
 }
 
+async function assertManifestFactIdentity(state) {
+  const context = state.current;
+  const first = listingBytes(context, 1);
+  const repeated = listingBytes(context, 4, {
+    factId: "listing-1",
+    priorVersion: "observed-v1:g:0:e:1",
+  });
+  const corrected = listingBytes(context, 4);
+  const manifest = await stageManifest(state.attester, context, {
+    start: "2026-01-01T10:00:00.000Z",
+  });
+  await stagePage(state.attester, context, manifest, 0, first);
+  await assert.rejects(stagePage(state.attester, context, manifest, 1, repeated), bounded.conflict);
+  await assert.rejects(stageTerminal(state.attester, context, manifest, 2, 2), bounded.unavailable);
+  await stagePage(state.attester, context, manifest, 1, corrected);
+  assert.equal(await stageTerminal(state.attester, context, manifest, 2, 2), 10000);
+  await stagePage(state.attester, context, manifest, 1, corrected);
+  const pages = await state.admin.query(
+    "SELECT records_bytes, fact_id FROM observed_publication.source_pages JOIN observed_publication.source_fact_ids USING (manifest_id,page_index) WHERE manifest_id=$1 ORDER BY page_index",
+    [manifest],
+  );
+  assert.deepEqual(
+    pages.rows.map((page) => page.records_bytes),
+    [Buffer.from(first), Buffer.from(corrected)],
+  );
+
+  assert.deepEqual(
+    pages.rows.map((page) => page.fact_id),
+    ["listing-1", "listing-4"],
+  );
+
+  const other = await stageManifest(state.attester, context, {
+    start: "2026-01-01T10:00:00.000Z",
+    through: windowEnd,
+    pages: 1,
+  });
+  await stagePage(state.attester, context, other, 0, first);
+  assert.equal(await stageTerminal(state.attester, context, other, 1, 1), 10000);
+}
+
 async function assertGuardScopeLink(state) {
   const insert =
     "INSERT INTO observed_publication.source_manifests " +
@@ -442,6 +483,7 @@ async function assertMeasuredEmpty(state) {
   for (const [relation, action] of [
     ["source_manifests", "UPDATE observed_publication.source_manifests SET page_count=2"],
     ["source_pages", "DELETE FROM observed_publication.source_pages"],
+    ["source_fact_ids", "DELETE FROM observed_publication.source_fact_ids"],
     ["source_terminals", "TRUNCATE observed_publication.source_terminals CASCADE"],
     ["certificates", "DELETE FROM observed_publication.certificates"],
     ["certificate_pages", "TRUNCATE observed_publication.certificate_pages"],
@@ -554,6 +596,8 @@ function registerRestrictedCases() {
     assertInvalidPages(state));
   test("trusted source pages preserve exact bytes and seal only with contiguous ordered evidence", () =>
     assertStaging(state));
+  test("a fact ID can occur only once across a manifest and a rejected page leaves its ordinal free", () =>
+    assertManifestFactIdentity(state));
   test("guard inserts require an existing immutable scope and matching connection subject", () =>
     assertGuardScopeLink(state));
   test("explicit terminal proof attests measured empty and every relation rejects mutation", () =>

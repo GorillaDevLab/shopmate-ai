@@ -81,6 +81,16 @@ CREATE TABLE observed_publication.source_pages (
       AND last_sequence<=9007199254740991)) IS TRUE)
 );
 
+-- The frozen publication chain permits each fact ID only once across its pages.
+CREATE TABLE observed_publication.source_fact_ids (
+  manifest_id UUID NOT NULL,
+  page_index INTEGER NOT NULL,
+  fact_id TEXT COLLATE "C" NOT NULL CHECK (public.observed_opaque_text(fact_id,256)),
+  PRIMARY KEY (manifest_id,fact_id),
+  FOREIGN KEY (manifest_id,page_index)
+    REFERENCES observed_publication.source_pages(manifest_id,page_index) ON DELETE RESTRICT
+);
+
 CREATE TABLE observed_publication.source_terminals (
   manifest_id UUID PRIMARY KEY REFERENCES observed_publication.source_manifests(manifest_id) ON DELETE RESTRICT,
   eligible_count BIGINT NOT NULL CHECK (eligible_count BETWEEN 0 AND 9007199254740991),
@@ -119,7 +129,7 @@ CREATE TABLE observed_publication.certificate_pages (
 DO $$
 DECLARE table_ TEXT;
 BEGIN
-  FOREACH table_ IN ARRAY ARRAY['source_manifests','source_pages','source_terminals','certificates','certificate_pages']
+  FOREACH table_ IN ARRAY ARRAY['source_manifests','source_pages','source_fact_ids','source_terminals','certificates','certificate_pages']
   LOOP
     EXECUTE format('ALTER TABLE observed_publication.%I ENABLE ROW LEVEL SECURITY',table_);
     EXECUTE format('ALTER TABLE observed_publication.%I FORCE ROW LEVEL SECURITY',table_);
@@ -362,7 +372,7 @@ $$;
 
 CREATE FUNCTION observed_publication.inspect_source_page(
   source_ observed_publication.source_manifests, bytes_ BYTEA,
-  OUT record_count INTEGER, OUT first_sequence BIGINT, OUT last_sequence BIGINT
+  OUT record_count INTEGER, OUT first_sequence BIGINT, OUT last_sequence BIGINT, OUT fact_ids TEXT[]
 ) RETURNS RECORD
 LANGUAGE plpgsql STABLE SET search_path=pg_catalog,pg_temp AS $$
 DECLARE raw_ TEXT; scope_ public.observed_scopes; ordered_ BOOLEAN; unique_ BOOLEAN; valid_ BOOLEAN;
@@ -377,10 +387,11 @@ BEGIN
   IF json_array_length(raw_::json)>200 THEN RAISE EXCEPTION 'Observed source bound exceeded' USING ERRCODE='22003'; END IF;
   SELECT * INTO scope_ FROM public.observed_scopes AS s WHERE s."scopeId"=source_.scope_id;
   SELECT count(*)::integer,min(sequence_)::bigint,max(sequence_)::bigint,
+    coalesce(array_agg(fact_id_ ORDER BY ordinal_),ARRAY[]::text[]),
     bool_and(prior_ IS NULL OR prior_<sequence_),count(*)=count(DISTINCT fact_id_ COLLATE "C"),
     bool_and(record_valid_ IS TRUE)
-  INTO record_count,first_sequence,last_sequence,ordered_,unique_,valid_
-  FROM (SELECT original_->>'factId' AS fact_id_, sequence_,
+  INTO record_count,first_sequence,last_sequence,fact_ids,ordered_,unique_,valid_
+  FROM (SELECT original_->>'factId' AS fact_id_, ordinal_, sequence_,
       lag(sequence_) OVER (ORDER BY ordinal_) AS prior_,
       observed_publication.valid_record(original_,source_,scope_) AS record_valid_
     FROM json_array_elements(raw_::json) WITH ORDINALITY AS records(original_,ordinal_)
@@ -392,6 +403,22 @@ BEGIN
 EXCEPTION
   WHEN SQLSTATE '22003' THEN RAISE EXCEPTION 'Observed source bound exceeded' USING ERRCODE='22003';
   WHEN data_exception THEN RAISE EXCEPTION 'Invalid observed source input' USING ERRCODE='22023';
+END
+$$;
+
+CREATE FUNCTION observed_publication.append_source_fact_ids(manifest_ UUID, position_ INTEGER, ids_ TEXT[])
+RETURNS VOID
+LANGUAGE plpgsql VOLATILE SET search_path=pg_catalog,pg_temp AS $$
+DECLARE inserted_ INTEGER;
+BEGIN
+  INSERT INTO observed_publication.source_fact_ids (manifest_id,page_index,fact_id)
+    SELECT manifest_,position_,fact_id FROM unnest(ids_) AS facts(fact_id)
+    ON CONFLICT (manifest_id,fact_id) DO NOTHING;
+  GET DIAGNOSTICS inserted_=ROW_COUNT;
+  -- Roll back the page and its memberships together without exposing the conflicting ID.
+  IF inserted_<>cardinality(ids_) THEN
+    RAISE EXCEPTION 'Observed source conflict' USING ERRCODE='OP002';
+  END IF;
 END
 $$;
 
@@ -432,6 +459,7 @@ BEGIN
     (manifest_id,page_index,records_bytes,records_hash,record_count,first_sequence,last_sequence)
     VALUES (manifest_,position_,bytes_,encode(sha256(bytes_),'hex'),
       stats_.record_count,stats_.first_sequence,stats_.last_sequence);
+  PERFORM observed_publication.append_source_fact_ids(manifest_,position_,stats_.fact_ids);
 END
 $$;
 
