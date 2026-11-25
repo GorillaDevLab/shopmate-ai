@@ -405,15 +405,16 @@ BEGIN
   IF position_ IS NULL OR position_ NOT BETWEEN 0 AND source_.page_count-1 THEN
     RAISE EXCEPTION 'Invalid observed source input' USING ERRCODE='22023';
   END IF;
-  IF EXISTS (SELECT FROM observed_publication.source_terminals AS t WHERE t.manifest_id=manifest_) THEN
-    RAISE EXCEPTION 'Observed source conflict' USING ERRCODE='OP002';
-  END IF;
+  -- A completed source can be retried after a lost response without adding pages.
   SELECT p.records_bytes INTO existing_ FROM observed_publication.source_pages AS p
     WHERE p.manifest_id=manifest_ AND p.page_index=position_;
   IF FOUND THEN
     IF existing_ IS DISTINCT FROM bytes_ THEN RAISE EXCEPTION 'Observed source conflict' USING ERRCODE='OP002'; END IF;
     PERFORM observed_publication.recheck_authority(source_.scope_id,principal_,'ATTEST_SOURCE',source_.domain,grant_);
     RETURN;
+  END IF;
+  IF EXISTS (SELECT FROM observed_publication.source_terminals AS t WHERE t.manifest_id=manifest_) THEN
+    RAISE EXCEPTION 'Observed source conflict' USING ERRCODE='OP002';
   END IF;
   SELECT * INTO stats_ FROM observed_publication.inspect_source_page(source_,bytes_);
   IF stats_.record_count=0 AND source_.page_count<>1 THEN

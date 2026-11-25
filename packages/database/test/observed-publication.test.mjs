@@ -386,7 +386,11 @@ async function assertStaging(state) {
   assert.equal(await stageTerminal(state.attester, context, manifest, 3, 2), 6666);
   assert.equal(await stageTerminal(state.attester, context, manifest, 3, 2), 6666);
   await assert.rejects(stageTerminal(state.attester, context, manifest, 3, 3), bounded.conflict);
-  await assert.rejects(stagePage(state.attester, context, manifest, 0, original), bounded.conflict);
+  await assert.rejects(
+    stagePage(state.attester, { ...context, grant: randomUUID() }, manifest, 0, original),
+    bounded.denied,
+  );
+  await stagePage(state.attester, context, manifest, 0, original);
   await assert.rejects(
     stagePage(state.attester, context, manifest, 0, listingBytes(context, 2)),
     bounded.conflict,
