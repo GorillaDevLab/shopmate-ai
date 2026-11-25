@@ -1204,6 +1204,30 @@ function typedFailure(code) {
   return { ok: false, error: { code } };
 }
 
+async function assertRejectedPublishRequests(publisher, request) {
+  const unsupportedModel = { ...request, modelVersion: "mock-business-observed-v0" };
+  const unsafeOrdinal = { ...request, expectedSequence: Number.MAX_SAFE_INTEGER + 1 };
+  const cases = [
+    [unsupportedModel, "VERSION_MISMATCH"],
+    [unsafeOrdinal, "OVERFLOW"],
+    [null, "INVALID_INPUT"],
+    [{ ...request, pageCount: 1 }, "INVALID_INPUT"],
+    [{ ...request, modelVersion: 1 }, "INVALID_INPUT"],
+    [{ ...request, modelVersion: " old-model " }, "INVALID_INPUT"],
+    [{ ...request, modelVersion: "" }, "INVALID_INPUT"],
+    [{ ...request, expectedSequence: "9007199254740992" }, "INVALID_INPUT"],
+    [{ ...request, expectedSequence: Infinity }, "INVALID_INPUT"],
+    [{ ...request, expectedSequence: 1.5 }, "INVALID_INPUT"],
+    [{ ...unsupportedModel, through: windowStart }, "INVALID_INPUT"],
+    [{ ...unsafeOrdinal, pageCount: 1 }, "INVALID_INPUT"],
+  ];
+  const results = await Promise.all(cases.map(([input]) => publisher.publishObserved(input)));
+  assert.deepEqual(
+    results,
+    cases.map(([, code]) => typedFailure(code)),
+  );
+}
+
 async function assertStrictFacade(state) {
   const { createObservedPublisher } = await import(
     "../dist/src/observations/observed-publication.js"
@@ -1223,13 +1247,7 @@ async function assertStrictFacade(state) {
     state.current.consumerGrant,
     0,
   );
-  for (const rejected of [
-    null,
-    { ...request, pageCount: 1 },
-    { ...request, expectedSequence: 9007199254740992 },
-  ]) {
-    assert.deepEqual(await publisher.publishObserved(rejected), typedFailure("INVALID_INPUT"));
-  }
+  await assertRejectedPublishRequests(publisher, request);
   for (const rejected of [
     { ...read, grantId: {} },
     { ...read, pageIndex: -1 },
@@ -1313,7 +1331,7 @@ function registerSealCases(state) {
     assertPublicationCommitsFirst(state));
   test("expired publisher and consumer grants deny after the source-control wait", () =>
     assertPublicationExpiry(state));
-  test("typed facade rejects malformed publication input before checking out a connection", () =>
+  test("typed facade returns bounded input, version and overflow errors before checking out a connection", () =>
     assertStrictFacade(state));
   test("typed facade seals and reads through scoped transactions and bounds database failures", () =>
     assertFacadeRpc(state));

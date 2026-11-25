@@ -5,6 +5,7 @@ import {
   ObservedPublicationRequestV1Schema,
   ObservedPublicationV1Schema,
   ObservedPublishedPageV1Schema,
+  SourceVersionSchema,
   TenantIdSchema,
   type ObservedErrorCode,
   type ObservedPublicationReadV1,
@@ -21,6 +22,7 @@ const maxRequestBytes = 8 * 1024;
 const maxResultBytes = 1024 * 1024 + 2 * 8 * 1024 + 64;
 const publishSql = "SELECT observed_publication.publish($1::jsonb,$2::text)::text AS result";
 const readPageSql = "SELECT observed_publication.read_page($1::jsonb,$2::text)::text AS result";
+const supportedModelVersion = ObservedPublicationRequestV1Schema.unwrap().shape.modelVersion.value;
 
 export interface ObservedPublisherOptions {
   readonly pool: Pick<Pool, "connect">;
@@ -36,6 +38,7 @@ type EncodedRequest<T> = Readonly<{ request: T; json: string }>;
 type PublicationOperation<I, O> = Readonly<{
   sql: typeof publishSql | typeof readPageSql;
   request: Decoder<I>;
+  classifyInvalidRequest?(input: unknown): ObservedErrorCode;
   result: Decoder<O>;
   matches(request: I, result: O): boolean;
 }>;
@@ -66,10 +69,42 @@ function databaseFailure(error: unknown): Failure {
   }
 }
 
-function encodeRequest<T>(schema: Decoder<T>, input: unknown): ObservedResult<EncodedRequest<T>> {
+function classifyInvalidPublishRequest(input: unknown): ObservedErrorCode {
+  if (
+    typeof input !== "object" ||
+    input === null ||
+    Array.isArray(input) ||
+    !("modelVersion" in input) ||
+    !("expectedSequence" in input)
+  )
+    return "INVALID_INPUT";
+  const { modelVersion, expectedSequence } = input;
+  const unsupported =
+    modelVersion !== supportedModelVersion && SourceVersionSchema.safeParse(modelVersion).success;
+  const overflow =
+    typeof expectedSequence === "number" &&
+    Number.isInteger(expectedSequence) &&
+    expectedSequence > Number.MAX_SAFE_INTEGER;
+  if (!unsupported && !overflow) return "INVALID_INPUT";
+
+  // Check the remaining shape and partition rules with only these two bounds restored.
+  const candidate = {
+    ...input,
+    modelVersion: unsupported ? supportedModelVersion : modelVersion,
+    expectedSequence: overflow ? Number.MAX_SAFE_INTEGER : expectedSequence,
+  };
+  if (!ObservedPublicationRequestV1Schema.safeParse(candidate).success) return "INVALID_INPUT";
+  return overflow ? "OVERFLOW" : "VERSION_MISMATCH";
+}
+
+function encodeRequest<T>(
+  schema: Decoder<T>,
+  input: unknown,
+  classifyInvalidRequest?: (input: unknown) => ObservedErrorCode,
+): ObservedResult<EncodedRequest<T>> {
   try {
     const parsed = schema.safeParse(input);
-    if (!parsed.success) return failure("INVALID_INPUT");
+    if (!parsed.success) return failure(classifyInvalidRequest?.(input) ?? "INVALID_INPUT");
     const json = JSON.stringify(parsed.data);
     if (typeof json !== "string") return failure("INVALID_INPUT");
     if (Buffer.byteLength(json, "utf8") > maxRequestBytes) return failure("OVERFLOW");
@@ -109,6 +144,7 @@ function samePartition(request: Partition, publication: Partition): boolean {
 const publish: PublicationOperation<ObservedPublicationRequestV1, ObservedPublicationV1> = {
   sql: publishSql,
   request: ObservedPublicationRequestV1Schema,
+  classifyInvalidRequest: classifyInvalidPublishRequest,
   result: ObservedPublicationV1Schema,
   matches: (request, publication) =>
     samePartition(request, publication) &&
@@ -201,7 +237,7 @@ async function call<I, O>(
   operation: PublicationOperation<I, O>,
   request: I,
 ): Promise<ObservedResult<O>> {
-  const input = encodeRequest(operation.request, request);
+  const input = encodeRequest(operation.request, request, operation.classifyInvalidRequest);
   if (!input.ok) return input;
   return transaction(options.pool, (client) =>
     invoke(client, operation, input.value, options.principalUserId),
