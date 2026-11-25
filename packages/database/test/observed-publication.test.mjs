@@ -1200,6 +1200,97 @@ async function assertPublicationExpiry(state) {
   );
 }
 
+function typedFailure(code) {
+  return { ok: false, error: { code } };
+}
+
+async function assertStrictFacade(state) {
+  const { createObservedPublisher } = await import(
+    "../dist/src/observations/observed-publication.js"
+  );
+  let checkouts = 0;
+  const pool = {
+    connect: () => {
+      checkouts += 1;
+      throw new Error("Unexpected checkout");
+    },
+  };
+  assert.throws(() => createObservedPublisher({ pool, principalUserId: " `x`" }), TypeError);
+  const publisher = createObservedPublisher({ pool, principalUserId: principal });
+  const request = publicationRequest(state.current, "typed-inputs");
+  const read = pageRequest(
+    { ...request, publicationId: "opaque", publicationHash: wrongHash },
+    state.current.consumerGrant,
+    0,
+  );
+  for (const rejected of [
+    null,
+    { ...request, pageCount: 1 },
+    { ...request, expectedSequence: 9007199254740992 },
+  ]) {
+    assert.deepEqual(await publisher.publishObserved(rejected), typedFailure("INVALID_INPUT"));
+  }
+  for (const rejected of [
+    { ...read, grantId: {} },
+    { ...read, pageIndex: -1 },
+    { ...read, terminalCoverage: null },
+  ]) {
+    assert.deepEqual(await publisher.readPublishedPage(rejected), typedFailure("INVALID_INPUT"));
+  }
+  assert.equal(checkouts, 0);
+}
+
+async function assertTypedFailureMapping(publisher, consumer, request, page) {
+  assert.deepEqual(
+    await publisher.publishObserved({ ...request, grantId: randomUUID() }),
+    typedFailure("FORBIDDEN"),
+  );
+  assert.deepEqual(
+    await publisher.publishObserved({ ...request, expectedSequence: 3 }),
+    typedFailure("CONFLICT"),
+  );
+  const missing = { ...request, subject: { kind: "SKU", externalSkuId: "typed-absent" } };
+  assert.deepEqual(await publisher.publishObserved(missing), typedFailure("SOURCE_UNAVAILABLE"));
+  assert.deepEqual(
+    await publisher.publishObserved({ ...missing, configHash: wrongHash }),
+    typedFailure("VERSION_MISMATCH"),
+  );
+  assert.deepEqual(
+    await consumer.readPublishedPage({ ...page, publicationHash: wrongHash }),
+    typedFailure("NOT_FOUND"),
+  );
+}
+
+async function assertFacadeRpc(state) {
+  const { createObservedPublisher } = await import(
+    "../dist/src/observations/observed-publication.js"
+  );
+  const { request, bytes } = await stagePublication(state, "typed-facade", [109], {
+    counts: [1, 1],
+  });
+  const publishing = new pg.Pool({ connectionString: loginUrl(state.url, publisherLogin) });
+  const consuming = new pg.Pool({ connectionString: loginUrl(state.url, consumerLogin) });
+  const publisher = createObservedPublisher({ pool: publishing, principalUserId: principal });
+  const consumer = createObservedPublisher({ pool: consuming, principalUserId: principal });
+  try {
+    const certified = await publisher.publishObserved(request);
+    assert.equal(certified.ok, true);
+    const page = pageRequest(certified.value, state.current.consumerGrant, 0);
+    const captured = await consumer.readPublishedPage(page);
+    assert.equal(captured.ok, true);
+    assert.deepEqual(captured.value.records, JSON.parse(bytes[0]));
+    assert.deepEqual(
+      captured.value.publication,
+      JSON.parse(await publish(state.publisher, request)),
+    );
+    await assertTypedFailureMapping(publisher, consumer, request, page);
+    assert.deepEqual(await publisher.publishObserved(request), certified);
+    assert.deepEqual(await consumer.readPublishedPage(page), captured);
+  } finally {
+    await Promise.all([publishing.end(), consuming.end()]);
+  }
+}
+
 function registerSealCases(state) {
   test("publisher seals multipage exact bytes with linked hashes and measured partial terminal coverage", () =>
     assertCertifiedPublication(state));
@@ -1222,6 +1313,10 @@ function registerSealCases(state) {
     assertPublicationCommitsFirst(state));
   test("expired publisher and consumer grants deny after the source-control wait", () =>
     assertPublicationExpiry(state));
+  test("typed facade rejects malformed publication input before checking out a connection", () =>
+    assertStrictFacade(state));
+  test("typed facade seals and reads through scoped transactions and bounds database failures", () =>
+    assertFacadeRpc(state));
 }
 
 function registerRestrictedCases() {
