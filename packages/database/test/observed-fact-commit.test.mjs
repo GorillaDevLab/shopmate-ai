@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import process from "node:process";
 import { after, before, test } from "node:test";
@@ -436,6 +437,45 @@ async function assertExactPin(state) {
   await assert.rejects(state.consumer.query(query, [source.id, 0]), { code: "42501" });
 }
 
+async function assertImmutableHistoryGuards(state) {
+  const immutable = { code: "23514", constraint: "observed_history_immutable" };
+  const originalRelations = [
+    "source_manifests",
+    "source_pages",
+    "source_fact_ids",
+    "source_fact_versions",
+    "source_terminals",
+    "certificates",
+    "certificate_pages",
+  ];
+  const publicationTruncate =
+    "TRUNCATE " + originalRelations.map((relation) => "observed_publication." + relation).join(",");
+  for (const mutation of [publicationTruncate, "TRUNCATE observed_commit.consumer_state"]) {
+    await state.admin.query("BEGIN");
+    try {
+      await assert.rejects(state.admin.query(mutation), immutable);
+    } finally {
+      await state.admin.query("ROLLBACK");
+    }
+  }
+}
+
+async function assertManifestIntegrity(state) {
+  const sql = `INSERT INTO observed_commit.consumer_state
+    (manifest_id,fence,lease_grant_id,lease_login,lease_principal,lease_until)
+    VALUES ($1,1,$2,SESSION_USER,$3,clock_timestamp())`;
+  await state.admin.query("BEGIN");
+  try {
+    await state.admin.query("SET LOCAL ROLE shopmate_observed_guard");
+    await assert.rejects(state.admin.query(sql, [randomUUID(), state.current.grant, principal]), {
+      code: "23503",
+      constraint: "observed_consumer_state_certificate",
+    });
+  } finally {
+    await state.admin.query("ROLLBACK");
+  }
+}
+
 async function assertDirectBounds(state) {
   const source = await stageEmpty(state, "lease-input-bounds", clock);
   const request = leaseRequest(source, state.current.grant);
@@ -504,6 +544,10 @@ function registerLeaseProof(state) {
     assertPrivateState(state));
   test("the private certified page seam yields exactly its sealed metadata and source bytes", () =>
     assertExactPin(state));
+  test("immutable publication and consumer state retain their protective TRUNCATE errors", () =>
+    assertImmutableHistoryGuards(state));
+  test("consumer state cannot be created for a nonexistent certificate by the guard", () =>
+    assertManifestIntegrity(state));
   test("direct lease requests reject malformed or excessive values before writing state", () =>
     assertDirectBounds(state));
   test("rewinding business time before certificate availability denies a lease despite its earlier cutoff", () =>

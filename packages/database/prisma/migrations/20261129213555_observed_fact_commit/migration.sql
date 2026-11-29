@@ -6,7 +6,7 @@ GRANT USAGE ON SCHEMA observed_commit TO shopmate_observed_guard,shopmate_observ
 
 -- The manifest already identifies the exact immutable scope, partition and certificate.
 CREATE TABLE observed_commit.consumer_state (
-  manifest_id UUID PRIMARY KEY REFERENCES observed_publication.certificates(manifest_id) ON DELETE RESTRICT,
+  manifest_id UUID PRIMARY KEY,
   fence BIGINT NOT NULL CHECK (fence BETWEEN 1 AND 9007199254740991),
   lease_grant_id UUID NOT NULL,
   lease_login NAME NOT NULL,
@@ -24,6 +24,24 @@ CREATE POLICY guard_read ON observed_commit.consumer_state FOR SELECT TO shopmat
 CREATE POLICY guard_insert ON observed_commit.consumer_state FOR INSERT TO shopmate_observed_guard WITH CHECK (true);
 CREATE POLICY guard_renew ON observed_commit.consumer_state FOR UPDATE TO shopmate_observed_guard
   USING (true) WITH CHECK (true);
+
+-- Certificates cannot change or disappear. A foreign key would intercept the legacy TRUNCATE guard.
+CREATE FUNCTION observed_commit.check_state_certificate() RETURNS TRIGGER
+LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT FROM observed_publication.certificates AS c WHERE c.manifest_id=NEW.manifest_id
+  ) THEN
+    RAISE EXCEPTION 'Observed consumer state requires a certificate'
+      USING ERRCODE='23503', CONSTRAINT='observed_consumer_state_certificate';
+  END IF;
+  RETURN NEW;
+END
+$$;
+CREATE TRIGGER checked_certificate BEFORE INSERT OR UPDATE OF manifest_id ON observed_commit.consumer_state
+  FOR EACH ROW EXECUTE FUNCTION observed_commit.check_state_certificate();
+CREATE TRIGGER retain_fence BEFORE DELETE OR TRUNCATE ON observed_commit.consumer_state
+  FOR EACH STATEMENT EXECUTE FUNCTION public.observed_reject_history_mutation();
 
 CREATE FUNCTION observed_commit.decode_lease(request_ JSONB,
   OUT partition observed_publication.request_partition, OUT expected_fence BIGINT
