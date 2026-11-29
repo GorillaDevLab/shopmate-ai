@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { readFile, readdir } from "node:fs/promises";
 import process from "node:process";
 import { after, before, test } from "node:test";
@@ -382,6 +383,10 @@ function registerRestricted() {
     assertHistoricalLease(state));
   registerLeaseProof(state);
   registerRaces(state);
+  test("typed consumer uses the genuine restricted database operations", () =>
+    assertTypedConsumer(state));
+  test("typed consumer rolls back incorrect or excessive SQL responses", () =>
+    assertAdapterResultSafety(state));
   test("atomic append keeps original fact bytes and distinct membership across ten retries", () =>
     assertAtomicLineage(state));
 }
@@ -906,6 +911,107 @@ async function assertAtomicLineage(state) {
     assertStoredCosts(await storedLineage(state, label), { r1, r2, a1, b1, b2 });
   } finally {
     await setClock(state, state.current.scope, clock);
+  }
+}
+
+function typedFailure(code) {
+  return { ok: false, error: { code } };
+}
+
+async function assertTypedRequestFailures(writer, request, leaseInput) {
+  const unsafeFence = Number.MAX_SAFE_INTEGER + 1;
+  for (const [patch, failure] of [
+    [{ fence: 0 }, "INVALID_INPUT"],
+    [{ fence: unsafeFence }, "OVERFLOW"],
+    [{ fence: unsafeFence, extra: 1 }, "INVALID_INPUT"],
+    [{ pageHash: "0".repeat(64) }, "CONFLICT"],
+    [{ grantId: randomUUID() }, "FORBIDDEN"],
+    [{ publicationHash: "0".repeat(64) }, "NOT_FOUND"],
+  ]) {
+    assert.deepEqual(
+      await writer.appendObservedPage({ ...request, ...patch }),
+      typedFailure(failure),
+    );
+  }
+  assert.deepEqual(
+    await writer.acquireObservedLease({ ...leaseInput, expectedFence: unsafeFence }),
+    typedFailure("OVERFLOW"),
+  );
+}
+
+async function assertTypedConsumer(state) {
+  const { createObservedConsumer } = await import("../dist/src/observations/observed-writer.js");
+  const source = await stageEmpty(state, "typed-consumer", clock);
+  const leaseInput = leaseRequest(source, state.current.grant);
+  const pool = new pg.Pool({
+    connectionString: requireIsolatedDatabaseUrl(loginUrl(state.url, consumer)),
+  });
+  const writer = createObservedConsumer({ pool, principalUserId: principal });
+  try {
+    const granted = await writer.acquireObservedLease(leaseInput);
+    assert.equal(granted.ok, true);
+    assert.equal(granted.value.fence, 1);
+    const request = await appendRequest(state, source, granted.value.fence);
+    await assertTypedRequestFailures(writer, request, leaseInput);
+    const written = await writer.appendObservedPage(request);
+    assert.equal(written.ok, true);
+    assert.deepEqual(await writer.appendObservedPage(request), written);
+    const renewed = await writer.acquireObservedLease({
+      ...leaseInput,
+      expectedFence: granted.value.fence,
+    });
+    assert.equal(renewed.ok, true);
+    assert.equal(renewed.value.nextPageIndex, null);
+    assert.equal(renewed.value.expectedCursor, null);
+  } finally {
+    await pool.end();
+  }
+}
+
+function interceptResult(result) {
+  const events = [];
+  const client = Object.assign(new EventEmitter(), {
+    async query(sql, values) {
+      if (values) {
+        assert.match(sql, /\(\$1::jsonb,\$2::text\)::text AS result$/u);
+        assert.equal(values[1], principal);
+        events.push("RPC");
+        return { rows: [{ result }] };
+      }
+      const command = sql.split(" ", 1)[0];
+      if (command !== "SET") events.push(command);
+      return { rows: [] };
+    },
+    release(discard) {
+      events.push(discard ? "DISCARD" : "RELEASE");
+    },
+  });
+  return { events, pool: { connect: async () => client } };
+}
+
+async function assertAdapterResultSafety(state) {
+  const { createObservedConsumer } = await import("../dist/src/observations/observed-writer.js");
+  const source = await stageEmpty(state, "typed-result-safety", clock);
+  const lease = await acquire(state.consumer, leaseRequest(source, state.current.grant));
+  const request = await appendRequest(state, source, lease.fence);
+  const received = await append(state.consumer, request);
+  for (const [result, failure] of [
+    ["x".repeat(16 * 1024 * 1024 + 1), "OVERFLOW"],
+    [received, "SOURCE_UNAVAILABLE"],
+    ["{ bad", "SOURCE_UNAVAILABLE"],
+    [
+      JSON.stringify({
+        ...received,
+        binding: { ...received.binding, externalStoreId: "mock/wrong" },
+      }),
+      "SOURCE_UNAVAILABLE",
+    ],
+    [JSON.stringify({ ...received, pageHash: "0".repeat(64) }), "SOURCE_UNAVAILABLE"],
+  ]) {
+    const { events, pool } = interceptResult(result);
+    const writer = createObservedConsumer({ pool, principalUserId: principal });
+    assert.deepEqual(await writer.appendObservedPage(request), typedFailure(failure));
+    assert.deepEqual(events, ["BEGIN", "RPC", "ROLLBACK", "RELEASE"]);
   }
 }
 
