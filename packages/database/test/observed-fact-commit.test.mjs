@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import process from "node:process";
 import { after, before, test } from "node:test";
@@ -104,7 +104,14 @@ async function authorize(state, context, login, capability) {
   const result = await state.admin.query(
     `INSERT INTO public.observed_principal_grants ("scopeId","organizationId","databaseRole","principalUserId",capability,"allowedDomains","expiresAt")
       VALUES ($1,$2,$3,$4,$5,$6,clock_timestamp()+interval '1 hour') RETURNING "grantId"`,
-    [context.scopeId, context.scope.organizationId, login, principal, capability, ["LISTING"]],
+    [
+      context.scopeId,
+      context.scope.organizationId,
+      login,
+      principal,
+      capability,
+      ["LISTING", "FROZEN_COST"],
+    ],
   );
   return result.rows[0].grantId;
 }
@@ -375,6 +382,8 @@ function registerRestricted() {
     assertHistoricalLease(state));
   registerLeaseProof(state);
   registerRaces(state);
+  test("atomic append keeps original fact bytes and distinct membership across ten retries", () =>
+    assertAtomicLineage(state));
 }
 
 function assertPrismaParity(state) {
@@ -746,6 +755,158 @@ function registerRaces(state) {
     assertRenewalExpiresWhileWaiting(state));
   test("generation reset holding source control denies renewal and retains prior consumer state", () =>
     assertGenerationReset(state));
+}
+
+async function stageFacts(state, request, pages) {
+  const id = await stageManifest(state, request, pages.length);
+  const { attesterGrant } = state.current;
+  for (const [index, bytes] of pages.entries()) {
+    await state.attester.query("SELECT observed_publication.stage_page($1,$2,$3,$4,$5)", [
+      id,
+      principal,
+      attesterGrant,
+      index,
+      Buffer.from(bytes),
+    ]);
+  }
+  const count = pages.reduce((sum, bytes) => sum + JSON.parse(bytes).length, 0);
+  await state.attester.query("SELECT observed_publication.stage_terminal($1,$2,$3,$4,$5)", [
+    id,
+    principal,
+    attesterGrant,
+    count,
+    count,
+  ]);
+  const published = await state.publisher.query(
+    "SELECT observed_publication.publish($1,$2)::text AS result",
+    [request, principal],
+  );
+  return { id, certificate: JSON.parse(published.rows[0].result) };
+}
+
+function financeFact(context, label, id, sequence, unitCostMinor, prior = null) {
+  const generation = context.scope.generation;
+  const payload = JSON.stringify(
+    {
+      externalSkuId: label,
+      externalOrderId: "order/采购-" + id,
+      externalLineId: "line/" + id,
+      quantity: 1,
+      frozenAt: window.periodEnd,
+      skuCostVersion: "cost/" + sequence,
+      unitCostMinor,
+      basis: "CONFIRMED",
+      currency: "CNY",
+      reason: null,
+    },
+    null,
+    2,
+  );
+  const envelope = {
+    schemaVersion: 1,
+    ledgerVersion: "observed-facts-v1",
+    binding: context.binding,
+    generation,
+    domain: "FROZEN_COST",
+    subject: { kind: "SKU", externalSkuId: label },
+    factId: id,
+    sequence,
+    priorVersion: prior === null ? null : "observed-v1:g:" + generation + ":e:" + prior,
+    sourceVersion: "observed-v1:g:" + generation + ":e:" + sequence,
+    producerVersion: producer,
+    modelVersion: model,
+    occurredAt: window.periodEnd,
+    observedAt: prior === null ? clock : later,
+    payloadHash: createHash("sha256").update(payload).digest("hex"),
+  };
+  return JSON.stringify(envelope).slice(0, -1) + ', "payload": ' + payload + " }";
+}
+
+function financeRequest(context, label, through = clock, ordinal = 1) {
+  return { ...publicationRequest(context, label, through, ordinal), domain: "FROZEN_COST" };
+}
+
+async function appendRequest(state, source, fence, pageIndex = 0) {
+  const scope = leaseRequest(source, state.current.grant);
+  delete scope.expectedFence;
+  const result = await state.consumer.query(
+    "SELECT observed_publication.read_page($1,$2) AS result",
+    [{ ...scope, pageIndex }, principal],
+  );
+  const { publication, ...page } = JSON.parse(result.rows[0].result);
+  return { ...scope, ...page, fence, through: publication.through };
+}
+
+async function append(client, request, actor = principal) {
+  const result = await client.query("SELECT observed_commit.append_page($1,$2)::text AS result", [
+    request,
+    actor,
+  ]);
+  return JSON.parse(result.rows[0].result);
+}
+
+async function storedLineage(state, subject) {
+  const result = await state.observer.query(
+    'SELECT p."receiptId",f.sequence::integer, f."factBytes", o."receiptId" AS origin, o."recordedAt" AS "recordedAt" ' +
+      'FROM public.observed_page_receipts AS p JOIN public.observed_receipt_members AS m USING ("receiptKey") ' +
+      'JOIN public.observed_facts AS f USING ("factKey") ' +
+      'JOIN public.observed_page_receipts AS o ON o."receiptKey"=f."originReceiptKey" ' +
+      'WHERE p."subjectId"=$1 ORDER BY p."recordedAt",p."receiptId",m.ordinal',
+    [subject],
+  );
+  return result.rows;
+}
+
+function assertStoredCosts(rows, { r1, r2, a1, b1, b2 }) {
+  assert.equal(rows.length, 4);
+  for (const [receipt, sequence, bytes] of [
+    [r1, 1, a1],
+    [r1, 2, b1],
+    [r2, 1, a1],
+    [r2, 3, b2],
+  ]) {
+    const row = rows.find(
+      (item) => item.receiptId === receipt.receiptId && item.sequence === sequence,
+    );
+    assert.deepEqual(row?.factBytes, Buffer.from(bytes));
+    assert.equal(row?.recordedAt.toISOString(), sequence === 3 ? r2.recordedAt : r1.recordedAt);
+  }
+}
+
+async function assertAtomicLineage(state) {
+  const label = "certified-cost-history";
+  const a1 = financeFact(state.current, label, "A", 1, 100);
+  const b1 = financeFact(state.current, label, "B", 2, 150);
+  const b2 = financeFact(state.current, label, "B", 3, 155, 2);
+  const p1 = await stageFacts(state, financeRequest(state.current, label), [
+    "[" + a1 + "," + b1 + "]",
+  ]);
+  const first = await acquire(state.consumer, leaseRequest(p1, state.current.grant));
+  const oldRequest = await appendRequest(state, p1, first.fence);
+  const r1 = await append(state.consumer, oldRequest);
+  await setClock(state, state.current.scope, later);
+  try {
+    const p2 = await stageFacts(state, financeRequest(state.current, label, later, 2), [
+      "[" + a1 + "," + b2 + "]",
+    ]);
+    const second = await acquire(state.consumer, leaseRequest(p2, state.current.grant));
+    const newRequest = await appendRequest(state, p2, second.fence);
+    const r2 = await append(state.consumer, newRequest);
+    assert.notEqual(r2.receiptId, r1.receiptId);
+    assert.deepEqual(
+      r1.factRefs.map((ref) => ref.originReceiptId),
+      [r1.receiptId, r1.receiptId],
+    );
+    assert.deepEqual(
+      r2.factRefs.map((ref) => ref.originReceiptId),
+      [r1.receiptId, r2.receiptId],
+    );
+    for (let i = 0; i < 10; i++) assert.deepEqual(await append(state.consumer, newRequest), r2);
+    assert.deepEqual(await append(state.consumer, oldRequest), r1);
+    assertStoredCosts(await storedLineage(state, label), { r1, r2, a1, b1, b2 });
+  } finally {
+    await setClock(state, state.current.scope, clock);
+  }
 }
 
 if (process.argv.includes("--restricted-observed-commit")) registerRestricted();

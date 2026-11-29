@@ -195,9 +195,251 @@ BEGIN
 END
 $$;
 
+
+GRANT UPDATE (next_page_index) ON observed_commit.consumer_state TO shopmate_observed_guard;
+GRANT SELECT ("scopeId","receiptId","subjectKind","subjectId","modelVersion","configHash","publicationId","publicationHash",
+    "pageId","pageIndex","pageHash","priorPageHash","expectedCursor","nextCursor","terminalCoverageBps","recordedAt"),
+  INSERT ("scopeId","receiptId",domain,"subjectKind","subjectId","periodStart","periodEnd",through,"modelVersion","configHash",
+    "publicationId","publicationHash","pageId","pageIndex","pageHash","priorPageHash","expectedCursor","nextCursor",
+    "terminalCoverageBps","recordCount") ON public.observed_page_receipts TO shopmate_observed_guard;
+GRANT SELECT ("scopeId",domain,"payloadHash","originReceiptKey","factBytes"),
+  INSERT ("scopeId",domain,"subjectKind","subjectId","factId",sequence,"priorSequence","producerVersion","modelVersion",
+    "occurredAt","observedAt","payloadHash",payload,"originReceiptKey","factBytes")
+  ON public.observed_facts TO shopmate_observed_guard;
+GRANT INSERT ("receiptKey",ordinal,"factKey","scopeId",domain,"subjectKind","subjectId")
+  ON public.observed_receipt_members TO shopmate_observed_guard;
+GRANT EXECUTE ON FUNCTION public.observed_fact_envelope(public.observed_facts,public.observed_scopes)
+  TO shopmate_observed_guard;
+CREATE POLICY observed_guard_append ON public.observed_page_receipts FOR INSERT TO shopmate_observed_guard WITH CHECK (true);
+CREATE POLICY observed_guard_append ON public.observed_facts FOR INSERT TO shopmate_observed_guard WITH CHECK (true);
+CREATE POLICY observed_guard_append ON public.observed_receipt_members FOR INSERT TO shopmate_observed_guard WITH CHECK (true);
+
+CREATE FUNCTION observed_commit.valid_hash(value_ JSONB) RETURNS BOOLEAN
+LANGUAGE SQL IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
+  SELECT jsonb_typeof(value_)='string' AND (value_#>>'{}') COLLATE "C" ~ '^[0-9a-f]{64}$'
+$$;
+
+CREATE FUNCTION observed_commit.valid_links(header_ JSONB, index_ INTEGER) RETURNS BOOLEAN
+LANGUAGE SQL IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
+  SELECT (
+    (prior_='null'::jsonb OR observed_commit.valid_hash(prior_))
+    AND (expected_='null'::jsonb OR (jsonb_typeof(expected_)='string'
+      AND public.observed_opaque_text(expected_#>>'{}',1024)))
+    AND (next_='null'::jsonb OR (jsonb_typeof(next_)='string'
+      AND public.observed_opaque_text(next_#>>'{}',1024)))
+    AND (coverage_='null'::jsonb OR (public.observed_json_keys(coverage_,ARRAY['coverageBasisPoints'])
+      AND public.observed_json_integer(coverage_->'coverageBasisPoints',0,10000)))
+    AND (prior_='null'::jsonb)=(index_=0) AND (expected_='null'::jsonb)=(index_=0)
+    AND (next_='null'::jsonb)=(coverage_<>'null'::jsonb)
+  ) IS TRUE
+  FROM (SELECT header_->'priorPageHash',header_->'expectedCursor',header_->'nextCursor',header_->'terminalCoverage')
+  AS links(prior_,expected_,next_,coverage_)
+$$;
+
+CREATE FUNCTION observed_commit.decode_append(request_ JSONB,
+  OUT partition observed_publication.request_partition, OUT fence BIGINT, OUT page_index INTEGER
+) RETURNS RECORD
+LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
+DECLARE header_ JSONB; records_ JSONB; fence_ NUMERIC;
+BEGIN
+  IF pg_column_size(request_)>16777216 THEN
+    RAISE EXCEPTION 'Observed source bound exceeded' USING ERRCODE='22003';
+  END IF;
+  IF jsonb_typeof(request_) IS DISTINCT FROM 'object' THEN
+    RAISE EXCEPTION 'Invalid observed source input' USING ERRCODE='22023';
+  END IF;
+  records_:=request_->'records';
+  header_:=request_-'records';
+  partition:=observed_publication.decode_partition(header_,ARRAY[
+    'publicationId','publicationHash','pageId','pageIndex','pageHash','priorPageHash','expectedCursor',
+    'nextCursor','terminalCoverage','through','fence']);
+  fence_:=public.observed_json_number(header_->'fence');
+  IF (jsonb_typeof(records_)='array' AND fence_>=1 AND trunc(fence_)=fence_
+    AND public.observed_json_id(header_->'publicationId') AND observed_commit.valid_hash(header_->'publicationHash')
+    AND public.observed_json_id(header_->'pageId') AND observed_commit.valid_hash(header_->'pageHash')
+    AND public.observed_json_integer(header_->'pageIndex',0,4095)
+    AND public.observed_json_time(header_->'through')>=partition.period_end) IS NOT TRUE THEN
+    RAISE EXCEPTION 'Invalid observed source input' USING ERRCODE='22023';
+  END IF;
+  page_index:=(header_->>'pageIndex')::integer;
+  IF NOT observed_commit.valid_links(header_,page_index) THEN
+    RAISE EXCEPTION 'Invalid observed source input' USING ERRCODE='22023';
+  END IF;
+  -- JSONB may expand an original source page when it renders canonical whitespace.
+  IF fence_>9007199254740991 OR jsonb_array_length(records_)>200 OR octet_length(records_::text)>2097152 THEN
+    RAISE EXCEPTION 'Observed source bound exceeded' USING ERRCODE='22003';
+  END IF;
+  fence:=fence_::bigint;
+END
+$$;
+
+CREATE FUNCTION observed_commit.receipt_header(certificate_ JSONB, metadata_ JSONB) RETURNS JSONB
+LANGUAGE SQL IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
+  SELECT (certificate_-ARRAY['producerVersion','clockRevision','publicationSequence','pageCount',
+    'recordCount','chainHash','availableAt','recordedAt']) || metadata_
+$$;
+
+CREATE FUNCTION observed_commit.assert_witness(request_ JSONB, header_ JSONB, records_ JSON) RETURNS VOID
+LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+  IF (request_-ARRAY['grantId','fence','records']) IS DISTINCT FROM (header_-ARRAY['modelVersion','configHash'])
+    OR request_->'records' IS DISTINCT FROM records_::jsonb THEN
+    RAISE EXCEPTION 'Observed source conflict' USING ERRCODE='OP002';
+  END IF;
+END
+$$;
+
+CREATE FUNCTION observed_commit.new_receipt(
+  scope_ UUID, part_ observed_publication.request_partition, header_ JSONB, count_ INTEGER
+) RETURNS UUID
+LANGUAGE SQL VOLATILE SET search_path=pg_catalog,pg_temp AS $$
+  INSERT INTO public.observed_page_receipts
+    ("scopeId","receiptId",domain,"subjectKind","subjectId","periodStart","periodEnd",through,
+      "modelVersion","configHash","publicationId","publicationHash","pageId","pageIndex","pageHash",
+      "priorPageHash","expectedCursor","nextCursor","terminalCoverageBps","recordCount")
+  VALUES (scope_,'orc-'||gen_random_uuid(),part_.domain,part_.subject_kind,part_.subject_id,
+    part_.period_start,part_.period_end,public.observed_json_time(header_->'through'),header_->>'modelVersion',
+    header_->>'configHash',header_->>'publicationId',header_->>'publicationHash',header_->>'pageId',
+    (header_->>'pageIndex')::integer,header_->>'pageHash',header_->>'priorPageHash',header_->>'expectedCursor',
+    header_->>'nextCursor',(header_->'terminalCoverage'->>'coverageBasisPoints')::integer,count_)
+  RETURNING "receiptKey"
+$$;
+
+CREATE FUNCTION observed_commit.ensure_fact(
+  scope_ UUID, part_ observed_publication.request_partition, receipt_ UUID, original_ JSON
+) RETURNS UUID
+LANGUAGE plpgsql VOLATILE SET search_path=pg_catalog,pg_temp AS $$
+DECLARE fact_ JSONB:=original_::jsonb; bytes_ BYTEA:=convert_to(original_::text,'UTF8');
+  sequence_ BIGINT:=(fact_->>'sequence')::bigint; identity_ UUID; retained_ BYTEA;
+BEGIN
+  SELECT f."factKey",f."factBytes" INTO identity_,retained_ FROM public.observed_facts AS f
+  WHERE (f."scopeId",f.domain,f.sequence)=(scope_,part_.domain,sequence_);
+  IF FOUND THEN
+    IF retained_ IS DISTINCT FROM bytes_ THEN
+      RAISE EXCEPTION 'Observed source conflict' USING ERRCODE='OP002';
+    END IF;
+    RETURN identity_;
+  END IF;
+  INSERT INTO public.observed_facts
+    ("scopeId",domain,"subjectKind","subjectId","factId",sequence,"priorSequence","producerVersion","modelVersion",
+      "occurredAt","observedAt","payloadHash",payload,"originReceiptKey","factBytes")
+  VALUES (scope_,part_.domain,part_.subject_kind,part_.subject_id,fact_->>'factId',sequence_,
+    split_part(fact_->>'priorVersion',':',5)::bigint,fact_->>'producerVersion',fact_->>'modelVersion',
+    public.observed_json_time(fact_->'occurredAt'),public.observed_json_time(fact_->'observedAt'),
+    fact_->>'payloadHash',fact_->'payload',receipt_,bytes_)
+  RETURNING "factKey" INTO identity_;
+  RETURN identity_;
+END
+$$;
+
+CREATE FUNCTION observed_commit.write_page(
+  scope_ UUID, part_ observed_publication.request_partition, lease_ observed_commit.consumer_state,
+  header_ JSONB, records_ JSON, count_ INTEGER
+) RETURNS VOID
+LANGUAGE plpgsql VOLATILE SET search_path=pg_catalog,pg_temp AS $$
+DECLARE receipt_ UUID; member_ RECORD; fact_ UUID;
+BEGIN
+  IF lease_.next_page_index>0 AND NOT EXISTS (
+    SELECT FROM public.observed_page_receipts AS p WHERE p."scopeId"=scope_
+      AND (p."publicationId",p."publicationHash",p."pageIndex",p."pageHash",p."nextCursor")
+        =(header_->>'publicationId',header_->>'publicationHash',lease_.next_page_index-1,
+          header_->>'priorPageHash',header_->>'expectedCursor')
+  ) THEN RAISE EXCEPTION 'Observed source conflict' USING ERRCODE='OP002'; END IF;
+  receipt_:=observed_commit.new_receipt(scope_,part_,header_,count_);
+  FOR member_ IN SELECT original_,ordinal_ FROM json_array_elements(records_) WITH ORDINALITY AS r(original_,ordinal_)
+  LOOP
+    fact_:=observed_commit.ensure_fact(scope_,part_,receipt_,member_.original_);
+    INSERT INTO public.observed_receipt_members
+      ("receiptKey",ordinal,"factKey","scopeId",domain,"subjectKind","subjectId")
+    VALUES (receipt_,(member_.ordinal_-1)::integer,fact_,scope_,part_.domain,part_.subject_kind,part_.subject_id);
+  END LOOP;
+  UPDATE observed_commit.consumer_state SET next_page_index=lease_.next_page_index+1
+    WHERE manifest_id=lease_.manifest_id;
+EXCEPTION WHEN foreign_key_violation OR unique_violation THEN
+  RAISE EXCEPTION 'Observed source conflict' USING ERRCODE='OP002';
+END
+$$;
+
+CREATE FUNCTION observed_commit.find_receipt(scope_ UUID, part_ observed_publication.request_partition,
+  header_ JSONB, count_ INTEGER, OUT identity UUID, OUT receipt_id TEXT, OUT recorded_at TIMESTAMPTZ
+) RETURNS RECORD
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+  SELECT r."receiptKey",r."receiptId",r."recordedAt" INTO identity,receipt_id,recorded_at
+  FROM public.observed_page_receipts AS r
+  WHERE (r."scopeId",r.domain,r."subjectKind",r."subjectId",r."periodStart",r."periodEnd",r.through)
+    =(scope_,part_.domain,part_.subject_kind,part_.subject_id,part_.period_start,part_.period_end,
+      public.observed_json_time(header_->'through'))
+    AND (r."modelVersion",r."configHash",r."publicationId",r."publicationHash",r."pageId",r."pageIndex",
+      r."pageHash",r."recordCount")=(header_->>'modelVersion',header_->>'configHash',header_->>'publicationId',
+      header_->>'publicationHash',header_->>'pageId',(header_->>'pageIndex')::int,header_->>'pageHash',count_)
+    AND (r."priorPageHash",r."expectedCursor",r."nextCursor",r."terminalCoverageBps") IS NOT DISTINCT FROM
+      (header_->>'priorPageHash',header_->>'expectedCursor',header_->>'nextCursor',
+        (header_->'terminalCoverage'->>'coverageBasisPoints')::integer);
+  IF NOT FOUND THEN RAISE EXCEPTION 'Observed source conflict' USING ERRCODE='OP002'; END IF;
+END
+$$;
+
+CREATE FUNCTION observed_commit.member_refs(receipt_ UUID, records_ JSON, count_ INTEGER) RETURNS JSONB
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog,pg_temp AS $$
+DECLARE refs_ JSONB;
+BEGIN
+  SELECT coalesce(jsonb_agg(jsonb_build_object('factId',f."factId",'sourceVersion',r.original_->>'sourceVersion',
+    'payloadHash',f."payloadHash",'originReceiptId',origin."receiptId") ORDER BY m.ordinal),'[]'::jsonb)
+  INTO refs_
+  FROM json_array_elements(records_) WITH ORDINALITY AS r(original_,ordinal_)
+  JOIN public.observed_receipt_members AS m ON (m."receiptKey",m.ordinal)=(receipt_,r.ordinal_-1)
+  JOIN public.observed_facts AS f ON f."factKey"=m."factKey" AND f."factBytes"=convert_to(r.original_::text,'UTF8')
+  JOIN public.observed_page_receipts AS origin ON origin."receiptKey"=f."originReceiptKey";
+  IF jsonb_array_length(refs_)<>count_ THEN
+    RAISE EXCEPTION 'Observed source conflict' USING ERRCODE='OP002';
+  END IF;
+  RETURN refs_;
+END
+$$;
+
+-- Returns exactly the ObservedReceiptV1 fields, with database-stamped identity, time and origin refs.
+CREATE FUNCTION observed_commit.append_page(request_ JSONB, principal_ TEXT) RETURNS JSONB
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+DECLARE decoded_ RECORD; pin_ RECORD; page_ RECORD; receipt_ RECORD;
+  part_ observed_publication.request_partition; lease_ observed_commit.consumer_state;
+  records_ JSON; header_ JSONB; result_ JSONB;
+BEGIN
+  PERFORM observed_publication.validate_principal(principal_);
+  SELECT * INTO decoded_ FROM observed_commit.decode_append(request_);
+  part_:=decoded_.partition;
+  SELECT * INTO pin_ FROM observed_commit.lock_publication(part_,principal_,
+    request_->>'publicationId',request_->>'publicationHash');
+  lease_:=observed_commit.lock_lease(pin_.manifest_id);
+  PERFORM observed_commit.assert_lease(lease_,principal_,part_.grant_id,decoded_.fence);
+  IF decoded_.page_index>lease_.next_page_index THEN
+    RAISE EXCEPTION 'Observed source conflict' USING ERRCODE='OP002';
+  END IF;
+  SELECT * INTO page_ FROM observed_commit.pin_page(pin_.manifest_id,decoded_.page_index);
+  header_:=observed_commit.receipt_header(convert_from(page_.certificate_bytes,'UTF8')::jsonb,
+    convert_from(page_.metadata_bytes,'UTF8')::jsonb);
+  records_:=convert_from(page_.records_bytes,'UTF8')::json;
+  PERFORM observed_commit.assert_witness(request_,header_,records_);
+  IF decoded_.page_index=lease_.next_page_index THEN
+    PERFORM observed_publication.recheck_authority(pin_.scope_id,principal_,'CONSUME',part_.domain,part_.grant_id);
+    PERFORM observed_commit.assert_lease(lease_,principal_,part_.grant_id,decoded_.fence);
+    PERFORM observed_commit.write_page(pin_.scope_id,part_,lease_,header_,records_,page_.record_count);
+  END IF;
+  SELECT * INTO receipt_ FROM observed_commit.find_receipt(pin_.scope_id,part_,header_,page_.record_count);
+  result_:=header_||jsonb_build_object('receiptId',receipt_.receipt_id,'recordedAt',
+    observed_publication.utc_ms(receipt_.recorded_at),'recordCount',page_.record_count,
+    'factRefs',observed_commit.member_refs(receipt_.identity,records_,page_.record_count));
+  PERFORM observed_publication.recheck_authority(pin_.scope_id,principal_,'CONSUME',part_.domain,part_.grant_id);
+  PERFORM observed_commit.assert_lease(lease_,principal_,part_.grant_id,decoded_.fence);
+  RETURN result_;
+END
+$$;
+
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA observed_commit FROM PUBLIC;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA observed_commit TO shopmate_observed_guard;
-GRANT EXECUTE ON FUNCTION observed_commit.acquire_lease(JSONB,TEXT) TO shopmate_observed_consumer;
+GRANT EXECUTE ON FUNCTION observed_commit.acquire_lease(JSONB,TEXT),observed_commit.append_page(JSONB,TEXT)
+  TO shopmate_observed_consumer;
+ALTER FUNCTION observed_commit.append_page(JSONB,TEXT) OWNER TO shopmate_observed_guard;
 ALTER FUNCTION observed_commit.acquire_lease(JSONB,TEXT) OWNER TO shopmate_observed_guard;
 
 COMMIT;
