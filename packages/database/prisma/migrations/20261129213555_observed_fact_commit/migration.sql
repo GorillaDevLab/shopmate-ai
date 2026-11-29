@@ -236,6 +236,22 @@ LANGUAGE SQL IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
   AS links(prior_,expected_,next_,coverage_)
 $$;
 
+
+CREATE FUNCTION observed_commit.validate_records(records_ JSONB) RETURNS VOID
+LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+  -- JSONB may expand an original source page when it renders canonical whitespace.
+  IF jsonb_array_length(records_)>200 OR octet_length(records_::text)>2097152 THEN
+    RAISE EXCEPTION 'Observed source bound exceeded' USING ERRCODE='22003';
+  END IF;
+  IF EXISTS (SELECT FROM jsonb_array_elements(records_) AS r(fact_)
+    WHERE (public.observed_json_keys(fact_,ARRAY['schemaVersion','ledgerVersion','binding','generation','domain',
+      'subject','factId','sequence','priorVersion','sourceVersion','producerVersion','modelVersion','occurredAt',
+      'observedAt','payloadHash','payload']) AND jsonb_typeof(fact_->'payload')='object') IS NOT TRUE
+  ) THEN RAISE EXCEPTION 'Invalid observed source input' USING ERRCODE='22023'; END IF;
+END
+$$;
+
 CREATE FUNCTION observed_commit.decode_append(request_ JSONB,
   OUT partition observed_publication.request_partition, OUT fence BIGINT, OUT page_index INTEGER
 ) RETURNS RECORD
@@ -265,8 +281,8 @@ BEGIN
   IF NOT observed_commit.valid_links(header_,page_index) THEN
     RAISE EXCEPTION 'Invalid observed source input' USING ERRCODE='22023';
   END IF;
-  -- JSONB may expand an original source page when it renders canonical whitespace.
-  IF fence_>9007199254740991 OR jsonb_array_length(records_)>200 OR octet_length(records_::text)>2097152 THEN
+  PERFORM observed_commit.validate_records(records_);
+  IF fence_>9007199254740991 THEN
     RAISE EXCEPTION 'Observed source bound exceeded' USING ERRCODE='22003';
   END IF;
   fence:=fence_::bigint;

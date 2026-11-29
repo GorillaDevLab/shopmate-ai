@@ -383,6 +383,7 @@ function registerRestricted() {
     assertHistoricalLease(state));
   registerLeaseProof(state);
   registerRaces(state);
+  registerAppendProof(state);
   test("typed consumer uses the genuine restricted database operations", () =>
     assertTypedConsumer(state));
   test("typed consumer rolls back incorrect or excessive SQL responses", () =>
@@ -554,7 +555,7 @@ async function assertGrantCap(state) {
 
 function registerLeaseProof(state) {
   test("fresh Prisma deploy has no observed commit schema drift", () => assertPrismaParity(state));
-  test("only the consumer lease entry point is exposed and state uses forced RLS", () =>
+  test("lease is consumer-only and its state and pinned pages remain private", () =>
     assertPrivateState(state));
   test("the private certified page seam yields exactly its sealed metadata and source bytes", () =>
     assertExactPin(state));
@@ -909,6 +910,7 @@ async function assertAtomicLineage(state) {
     for (let i = 0; i < 10; i++) assert.deepEqual(await append(state.consumer, newRequest), r2);
     assert.deepEqual(await append(state.consumer, oldRequest), r1);
     assertStoredCosts(await storedLineage(state, label), { r1, r2, a1, b1, b2 });
+    assert.deepEqual(await ledgerCounts(state, label), { facts: 3, receipts: 2, members: 4 });
   } finally {
     await setClock(state, state.current.scope, clock);
   }
@@ -1013,6 +1015,394 @@ async function assertAdapterResultSafety(state) {
     assert.deepEqual(await writer.appendObservedPage(request), typedFailure(failure));
     assert.deepEqual(events, ["BEGIN", "RPC", "ROLLBACK", "RELEASE"]);
   }
+}
+
+async function confirmedAppend(state, source, pageIndex = 0) {
+  const lease = await acquire(state.consumer, leaseRequest(source, state.current.grant));
+  return appendRequest(state, source, lease.fence, pageIndex);
+}
+
+async function ledgerCounts(state, subject) {
+  const result = await state.observer.query(
+    'SELECT (SELECT count(*)::int FROM public.observed_facts WHERE "subjectId"=$1) AS facts,' +
+      ' (SELECT count(*)::int FROM public.observed_page_receipts WHERE "subjectId"=$1) AS receipts,' +
+      ' (SELECT count(*)::int FROM public.observed_receipt_members WHERE "subjectId"=$1) AS members',
+    [subject],
+  );
+  return result.rows[0];
+}
+
+async function assertUnchangedAppend(state, source) {
+  assert.deepEqual(await ledgerCounts(state, source.certificate.subject.externalSkuId), {
+    facts: 0,
+    receipts: 0,
+    members: 0,
+  });
+  assert.equal((await leaseRows(state, source.id))[0].next_page_index, 0);
+}
+
+async function assertMalformedPageAttempts(client, first) {
+  for (const patch of [
+    { fence: 0 },
+    { pageIndex: 4096 },
+    { extra: null },
+    { records: [null] },
+    { records: [{ ...first.records[0], oracle: false }] },
+  ]) {
+    await assert.rejects(append(client, { ...first, ...patch }), invalid);
+  }
+  await assert.rejects(append(client, { ...first, fence: Number.MAX_SAFE_INTEGER + 1 }), overflow);
+  await assert.rejects(append(client, { ...first, records: Array(201).fill(null) }), overflow);
+  await assert.rejects(append(client, { ...first, publicationHash: "1".repeat(64) }), missing);
+}
+
+async function assertInvalidPageAttempts(state, first, second, source) {
+  for (const patch of [
+    { binding: { ...first.binding, externalStoreId: "mock/foreign" } },
+    { generation: 1 },
+    { domain: "PRICE" },
+    { grantId: state.current.publisherGrant },
+  ]) {
+    await assert.rejects(append(state.consumer, { ...first, ...patch }), denied);
+  }
+  await assert.rejects(append(state.consumer, first, "source-worker"), denied);
+  await assert.rejects(
+    append(state.otherConsumer, { ...first, grantId: state.current.otherGrant }),
+    conflict,
+  );
+  await assert.rejects(append(state.consumer, second), conflict);
+  for (const patch of [
+    { fence: first.fence + 1 },
+    { pageId: "incorrect" },
+    { pageHash: "1".repeat(64) },
+    { nextCursor: "another-cursor" },
+    { through: later },
+    { records: [] },
+    { records: [{ ...first.records[0], occurredAt: window.periodStart }] },
+  ]) {
+    await assert.rejects(append(state.consumer, { ...first, ...patch }), conflict);
+  }
+  await assertMalformedPageAttempts(state.consumer, first);
+  await assertUnchangedAppend(state, source);
+}
+
+async function assertCursorAndWitness(state) {
+  const label = "certified-cost-cursor";
+  const request = financeRequest(state.current, label);
+  const pages = [10, 11].map(
+    (sequence) => "[" + financeFact(state.current, label, "C" + sequence, sequence, 100) + "]",
+  );
+  const source = await stageFacts(state, request, pages);
+  const first = await confirmedAppend(state, source);
+  const second = await appendRequest(state, source, first.fence, 1);
+  await assertInvalidPageAttempts(state, first, second, source);
+  const r1 = await append(state.consumer, first);
+  const renewed = await acquire(
+    state.consumer,
+    leaseRequest(source, state.current.grant, first.fence),
+  );
+  assert.equal(renewed.nextPageIndex, 1);
+  assert.equal(renewed.expectedCursor, first.nextCursor);
+  for (const patch of [
+    { expectedCursor: "wrong-cursor" },
+    { priorPageHash: "0".repeat(64) },
+    { terminalCoverage: { coverageBasisPoints: 9900 } },
+  ]) {
+    await assert.rejects(append(state.consumer, { ...second, ...patch }), conflict);
+  }
+  assert.equal((await leaseRows(state, source.id))[0].next_page_index, 1);
+  const r2 = await append(state.consumer, second);
+  assert.equal(r2.priorPageHash, r1.pageHash);
+  assert.equal(r2.expectedCursor, r1.nextCursor);
+  assert.deepEqual(r2.terminalCoverage, { coverageBasisPoints: 10000 });
+  assert.deepEqual(await append(state.consumer, first), r1);
+  assert.deepEqual(await append(state.consumer, second), r2);
+  assert.equal((await leaseRows(state, source.id))[0].next_page_index, 2);
+  assert.deepEqual(await ledgerCounts(state, label), { facts: 2, receipts: 2, members: 2 });
+}
+
+async function assertExplicitRollback(state, source, request) {
+  await state.consumer.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+  try {
+    const receipt = await append(state.consumer, request);
+    assert.equal(receipt.factRefs.length, 1);
+    await assert.rejects(state.consumer.query("SELECT 1/0"), { code: "22012" });
+  } finally {
+    await state.consumer.query("ROLLBACK");
+  }
+  await assertUnchangedAppend(state, source);
+}
+
+async function assertCommitRejected(state, source, request) {
+  await state.consumer.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+  try {
+    const receipt = await append(state.consumer, request);
+    assert.equal(receipt.factRefs.length, 1);
+    await assert.rejects(state.consumer.query("COMMIT"), {
+      code: "23514",
+      message: "Injected test commit failure",
+    });
+  } finally {
+    await state.consumer.query("ROLLBACK");
+  }
+  await assertUnchangedAppend(state, source);
+}
+
+async function assertDeferredRollback(state) {
+  const label = "certified-cost-rollback";
+  const fact = financeFact(state.current, label, "D", 20, 135);
+  const source = await stageFacts(state, financeRequest(state.current, label), ["[" + fact + "]"]);
+  const request = await confirmedAppend(state, source);
+  await assertExplicitRollback(state, source, request);
+  const { createObservedConsumer } = await import("../dist/src/observations/observed-writer.js");
+  const pool = new pg.Pool({
+    connectionString: requireIsolatedDatabaseUrl(loginUrl(state.url, consumer)),
+  });
+  const writer = createObservedConsumer({ pool, principalUserId: principal });
+  try {
+    await withDeferredCommitFailure(state, async () => {
+      await assertCommitRejected(state, source, request);
+      const attempted = await writer.appendObservedPage(request);
+      assert.deepEqual(attempted, typedFailure("SOURCE_UNAVAILABLE"));
+      await assertUnchangedAppend(state, source);
+    });
+    const success = await writer.appendObservedPage(request);
+    assert.equal(success.ok, true);
+    assert.deepEqual(await ledgerCounts(state, label), { facts: 1, receipts: 1, members: 1 });
+    assert.equal((await leaseRows(state, source.id))[0].next_page_index, 1);
+  } finally {
+    await pool.end();
+  }
+}
+
+async function withDeferredCommitFailure(state, run) {
+  await state.admin.query(
+    "CREATE FUNCTION observed_commit.fail_test_commit() RETURNS TRIGGER LANGUAGE plpgsql " +
+      "AS $failure$ BEGIN RAISE EXCEPTION 'Injected test commit failure' USING ERRCODE='23514'; END $failure$",
+  );
+  try {
+    await state.admin.query(
+      "CREATE CONSTRAINT TRIGGER fail_test_commit AFTER INSERT ON public.observed_receipt_members " +
+        "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.\"subjectId\"='certified-cost-rollback') " +
+        "EXECUTE FUNCTION observed_commit.fail_test_commit()",
+    );
+    await run();
+  } finally {
+    await state.admin.query(
+      "DROP TRIGGER IF EXISTS fail_test_commit ON public.observed_receipt_members",
+    );
+    await state.admin.query("DROP FUNCTION observed_commit.fail_test_commit()");
+  }
+}
+
+async function assertAppendRevokedFirst(state) {
+  const source = await stageEmpty(state, "append-revoked-first", clock);
+  const request = await confirmedAppend(state, source);
+  await state.admin.query("BEGIN");
+  let pending;
+  try {
+    await setGrantActive(state, request.grantId, false);
+    pending = outcome(append(state.consumer, request));
+    await assertBlocked(state.observer, state.consumer, state.admin);
+    await state.admin.query("COMMIT");
+    assert.equal((await pending).error?.code, denied.code);
+    await assertUnchangedAppend(state, source);
+  } finally {
+    await state.admin.query("ROLLBACK");
+    await pending;
+    await setGrantActive(state, request.grantId, true);
+  }
+}
+
+async function assertAppendCommitsFirst(state) {
+  const label = "append-committed-first";
+  const source = await stageEmpty(state, label, clock);
+  const request = await confirmedAppend(state, source);
+  await state.consumer.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+  let pending;
+  try {
+    const receipt = await append(state.consumer, request);
+    pending = outcome(setGrantActive(state, request.grantId, false));
+    await assertBlocked(state.observer, state.admin, state.consumer);
+    await state.consumer.query("COMMIT");
+    assert.ifError((await pending).error);
+    assert.deepEqual(await ledgerCounts(state, label), { facts: 0, receipts: 1, members: 0 });
+    assert.equal((await leaseRows(state, source.id))[0].next_page_index, 1);
+    await assert.rejects(append(state.consumer, request), denied);
+    await setGrantActive(state, request.grantId, true);
+    assert.deepEqual(await append(state.consumer, request), receipt);
+  } finally {
+    await state.consumer.query("ROLLBACK");
+    await pending;
+    await setGrantActive(state, request.grantId, true);
+  }
+}
+
+async function assertAppendLeaseExpiry(state) {
+  const source = await stageEmpty(state, "append-expired-fence", clock);
+  const request = await confirmedAppend(state, source);
+  await state.admin.query("BEGIN");
+  let pending;
+  try {
+    const shortened = await state.admin.query(
+      "UPDATE observed_commit.consumer_state SET lease_until=clock_timestamp()+interval '2 seconds' " +
+        "WHERE manifest_id=$1 RETURNING lease_until",
+      [source.id],
+    );
+    pending = outcome(append(state.consumer, request));
+    await assertBlocked(state.observer, state.consumer, state.admin);
+    await awaitDatabaseExpiry(state.observer, shortened.rows[0].lease_until);
+    await state.admin.query("COMMIT");
+    assert.equal((await pending).error?.code, conflict.code);
+    await assertUnchangedAppend(state, source);
+    const replacement = await acquire(
+      state.otherConsumer,
+      leaseRequest(source, state.current.otherGrant),
+    );
+    assert.equal(replacement.fence, request.fence + 1);
+    await assert.rejects(append(state.consumer, request), conflict);
+    const committed = await append(state.otherConsumer, {
+      ...request,
+      grantId: state.current.otherGrant,
+      fence: replacement.fence,
+    });
+    assert.deepEqual(committed.terminalCoverage, { coverageBasisPoints: 10000 });
+  } finally {
+    await state.admin.query("ROLLBACK");
+    await pending;
+  }
+}
+
+async function assertAppendReset(state) {
+  const current = await prepareScope(state, scopeFor("b"));
+  const scope = { ...state, current };
+  const source = await stageEmpty(scope, "certified-append-reset", clock);
+  const request = await confirmedAppend(scope, source);
+  await beginControl(state.control, current.scope.sessionId);
+  let pending;
+  try {
+    const reset = await state.control.query(
+      'UPDATE public."PlatformConnection" SET generation=generation+1 WHERE id=$1',
+      [current.scope.connectionId],
+    );
+    assert.equal(reset.rowCount, 1);
+    pending = outcome(append(state.consumer, request));
+    await waitLock(state.observer, CONTROL, false, state.consumer.processID);
+    await state.control.query("COMMIT");
+    assert.equal((await pending).error?.code, denied.code);
+    await assertUnchangedAppend(state, source);
+  } finally {
+    await state.control.query("ROLLBACK");
+    await pending;
+  }
+}
+
+async function assertAppendPrivileges(state) {
+  const source = await stageEmpty(state, "append-privileges", clock);
+  const request = await confirmedAppend(state, source);
+  for (const client of [state.attester, state.publisher])
+    await assert.rejects(append(client, request), { code: "42501" });
+  for (const relation of ["observed_page_receipts", "observed_facts", "observed_receipt_members"]) {
+    const access = await state.consumer.query(
+      "SELECT has_table_privilege($1,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE') AS table_access," +
+        " has_any_column_privilege($1,'SELECT,INSERT,UPDATE') AS column_access," +
+        " relrowsecurity,relforcerowsecurity FROM pg_class WHERE oid=$1::regclass",
+      ["public." + relation],
+    );
+    assert.deepEqual(access.rows, [
+      {
+        table_access: false,
+        column_access: false,
+        relrowsecurity: true,
+        relforcerowsecurity: true,
+      },
+    ]);
+  }
+  await assertUnchangedAppend(state, source);
+}
+
+async function assertAppendGrantExpiry(state) {
+  const source = await stageEmpty(state, "append-expired-grant", clock);
+  const request = await confirmedAppend(state, source);
+  await beginControl(state.control, state.current.scope.sessionId);
+  let pending;
+  try {
+    const deadline = await setGrantExpiry(state, request.grantId, "2 seconds");
+    pending = outcome(append(state.consumer, request));
+    await waitLock(state.observer, CONTROL, false, state.consumer.processID);
+    await awaitDatabaseExpiry(state.observer, deadline);
+    await state.control.query("COMMIT");
+    assert.equal((await pending).error?.code, denied.code);
+    await assertUnchangedAppend(state, source);
+  } finally {
+    await state.control.query("ROLLBACK");
+    await pending;
+    await setGrantExpiry(state, request.grantId, "1 hour");
+  }
+}
+
+async function assertAppendAvailability(state) {
+  const source = await stageEmpty(state, "append-availability", window.periodEnd);
+  const request = await confirmedAppend(state, source);
+  await setClock(state, state.current.scope, "2026-01-04T00:00:00.000Z");
+  try {
+    await assert.rejects(append(state.consumer, request), unavailable);
+    await assertUnchangedAppend(state, source);
+  } finally {
+    await setClock(state, state.current.scope, clock);
+  }
+  const receipt = await append(state.consumer, request);
+  assert.equal(receipt.through, window.periodEnd);
+  assert.deepEqual(receipt.terminalCoverage, { coverageBasisPoints: 10000 });
+}
+
+async function assertMissingPredecessorIsAtomic(state) {
+  const label = "certified-cost-missing-prior";
+  const old = financeFact(state.current, label, "E", 30, 100);
+  const unchanged = financeFact(state.current, label, "F", 31, 110);
+  const correction = financeFact(state.current, label, "E", 32, 150, 30);
+  const p1 = await stageFacts(state, financeRequest(state.current, label), [
+    "[" + old + "," + unchanged + "]",
+  ]);
+  await setClock(state, state.current.scope, later);
+  try {
+    const p2 = await stageFacts(state, financeRequest(state.current, label, later, 2), [
+      "[" + unchanged + "," + correction + "]",
+    ]);
+    const request = await confirmedAppend(state, p2);
+    await assert.rejects(append(state.consumer, request), conflict);
+    await assertUnchangedAppend(state, p2);
+    const original = await append(state.consumer, await confirmedAppend(state, p1));
+    const retried = await append(state.consumer, request);
+    assert.equal(retried.factRefs[0].originReceiptId, original.receiptId);
+    assert.equal(retried.factRefs[1].originReceiptId, retried.receiptId);
+    assert.deepEqual(await ledgerCounts(state, label), { facts: 3, receipts: 2, members: 4 });
+  } finally {
+    await setClock(state, state.current.scope, clock);
+  }
+}
+
+function registerAppendProof(state) {
+  test("append rechecks a grant expiring during the source-control wait", () =>
+    assertAppendGrantExpiry(state));
+  test("append checks certificate availability against the current business clock", () =>
+    assertAppendAvailability(state));
+  test("missing predecessor rolls back earlier new facts and the receipt before retry", () =>
+    assertMissingPredecessorIsAtomic(state));
+  test("append requires the certified complete witness and an exact moving cursor", () =>
+    assertCursorAndWitness(state));
+  test("a failed transaction or deferred checkout commit leaves no append effects", () =>
+    assertDeferredRollback(state));
+  test("revocation holding the grant lock defeats pending append without residue", () =>
+    assertAppendRevokedFirst(state));
+  test("append holding the grant lock serializes before revocation and denies revoked replays", () =>
+    assertAppendCommitsFirst(state));
+  test("lease expiry during append lock wait leaves no effects and fences a replacement owner", () =>
+    assertAppendLeaseExpiry(state));
+  test("generation reset holding source control defeats a pending certified append", () =>
+    assertAppendReset(state));
+  test("restricted append is consumer-only and raw graph storage stays inaccessible", () =>
+    assertAppendPrivileges(state));
 }
 
 if (process.argv.includes("--restricted-observed-commit")) registerRestricted();
