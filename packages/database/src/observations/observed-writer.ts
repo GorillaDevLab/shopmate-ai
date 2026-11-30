@@ -17,6 +17,7 @@ import type { Pool, PoolClient } from "pg";
 import { configureTransaction } from "../mock-platform/transaction.js";
 
 const maxBytes = 16 * 1024 * 1024;
+const maxPageRecords = 200;
 const appendSql = "SELECT observed_commit.append_page($1::jsonb,$2::text)::text AS result";
 const leaseSql = "SELECT observed_commit.acquire_lease($1::jsonb,$2::text)::text AS result";
 
@@ -69,8 +70,18 @@ function positiveInteger(value: unknown): value is number {
 
 function readAppendRequest(value: unknown): ObservedResult<AppendObservedPageV1> {
   if (!isRecord(value) || !positiveInteger(value.fence)) return failed("INVALID_INPUT");
-  const overflow = !Number.isSafeInteger(value.fence);
-  const parsed = AppendObservedPageV1Schema.safeParse(overflow ? { ...value, fence: 1 } : value);
+  const unsafeFence = !Number.isSafeInteger(value.fence);
+  const oversizedPage = Array.isArray(value.records) && value.records.length > maxPageRecords;
+  const overflow = unsafeFence || oversizedPage;
+  // Keep strict envelope validation without walking a page that exceeds the wire limit.
+  const candidate = overflow
+    ? {
+        ...value,
+        fence: unsafeFence ? 1 : value.fence,
+        records: oversizedPage ? [] : value.records,
+      }
+    : value;
+  const parsed = AppendObservedPageV1Schema.safeParse(candidate);
   if (!parsed.success) return failed("INVALID_INPUT");
   return overflow ? failed("OVERFLOW") : succeeded(parsed.data);
 }

@@ -945,6 +945,33 @@ async function assertTypedRequestFailures(writer, request, leaseInput) {
   );
 }
 
+async function assertTypedPageBound(createObservedConsumer, context, request) {
+  const { AppendObservedPageV1Schema } = await import("@shopmate/contracts");
+  const records = Array.from({ length: 201 }, (_, index) =>
+    JSON.parse(financeFact(context, request.subject.externalSkuId, String(index), index + 1, 100)),
+  );
+  const page = { ...request, domain: "FROZEN_COST", records };
+  assert.ok(
+    AppendObservedPageV1Schema.safeParse({ ...page, records: records.slice(0, 200) }).success,
+  );
+  let checkouts = 0;
+  const writer = createObservedConsumer({
+    principalUserId: principal,
+    pool: {
+      async connect() {
+        checkouts++;
+        throw new Error("Invalid page must not acquire a connection");
+      },
+    },
+  });
+  assert.deepEqual(await writer.appendObservedPage(page), typedFailure("OVERFLOW"));
+  assert.deepEqual(
+    await writer.appendObservedPage({ ...page, extra: true }),
+    typedFailure("INVALID_INPUT"),
+  );
+  assert.equal(checkouts, 0);
+}
+
 async function assertTypedConsumer(state) {
   const { createObservedConsumer } = await import("../dist/src/observations/observed-writer.js");
   const source = await stageEmpty(state, "typed-consumer", clock);
@@ -958,6 +985,7 @@ async function assertTypedConsumer(state) {
     assert.equal(granted.ok, true);
     assert.equal(granted.value.fence, 1);
     const request = await appendRequest(state, source, granted.value.fence);
+    await assertTypedPageBound(createObservedConsumer, state.current, request);
     await assertTypedRequestFailures(writer, request, leaseInput);
     const written = await writer.appendObservedPage(request);
     assert.equal(written.ok, true);
