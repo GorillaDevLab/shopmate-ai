@@ -828,6 +828,10 @@ function financeFact(context, label, id, sequence, unitCostMinor, prior = null) 
   return JSON.stringify(envelope).slice(0, -1) + ', "payload": ' + payload + " }";
 }
 
+function decimalPageIndex({ pageIndex, ...request }) {
+  return JSON.stringify(request).slice(0, -1) + ',"pageIndex":' + pageIndex + ".0}";
+}
+
 function financeRequest(context, label, through = clock, ordinal = 1) {
   return { ...publicationRequest(context, label, through, ordinal), domain: "FROZEN_COST" };
 }
@@ -1045,6 +1049,7 @@ async function assertMalformedPageAttempts(client, first) {
   for (const patch of [
     { fence: 0 },
     { pageIndex: 4096 },
+    { pageIndex: 0.5 },
     { extra: null },
     { records: [null] },
     { records: [{ ...first.records[0], oracle: false }] },
@@ -1096,7 +1101,7 @@ async function assertCursorAndWitness(state) {
   const first = await confirmedAppend(state, source);
   const second = await appendRequest(state, source, first.fence, 1);
   await assertInvalidPageAttempts(state, first, second, source);
-  const r1 = await append(state.consumer, first);
+  const r1 = await append(state.consumer, decimalPageIndex(first));
   const renewed = await acquire(
     state.consumer,
     leaseRequest(source, state.current.grant, first.fence),

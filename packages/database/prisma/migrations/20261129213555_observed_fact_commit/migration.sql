@@ -277,7 +277,7 @@ BEGIN
     AND public.observed_json_time(header_->'through')>=partition.period_end) IS NOT TRUE THEN
     RAISE EXCEPTION 'Invalid observed source input' USING ERRCODE='22023';
   END IF;
-  page_index:=(header_->>'pageIndex')::integer;
+  page_index:=public.observed_json_number(header_->'pageIndex')::integer;
   IF NOT observed_commit.valid_links(header_,page_index) THEN
     RAISE EXCEPTION 'Invalid observed source input' USING ERRCODE='22023';
   END IF;
@@ -326,7 +326,7 @@ CREATE FUNCTION observed_commit.ensure_fact(
 ) RETURNS UUID
 LANGUAGE plpgsql VOLATILE SET search_path=pg_catalog,pg_temp AS $$
 DECLARE fact_ JSONB:=original_::jsonb; bytes_ BYTEA:=convert_to(original_::text,'UTF8');
-  sequence_ BIGINT:=(fact_->>'sequence')::bigint; identity_ UUID; retained_ BYTEA;
+  sequence_ BIGINT:=public.observed_json_number(fact_->'sequence')::bigint; identity_ UUID; retained_ BYTEA;
 BEGIN
   SELECT f."factKey",f."factBytes" INTO identity_,retained_ FROM public.observed_facts AS f
   WHERE (f."scopeId",f.domain,f.sequence)=(scope_,part_.domain,sequence_);
