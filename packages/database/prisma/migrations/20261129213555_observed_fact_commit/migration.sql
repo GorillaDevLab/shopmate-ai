@@ -235,7 +235,35 @@ LANGUAGE SQL IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
   FROM (SELECT header_->'priorPageHash',header_->'expectedCursor',header_->'nextCursor',header_->'terminalCoverage')
   AS links(prior_,expected_,next_,coverage_)
 $$;
-
+-- Validate the submitted fact on its own terms. The immutable page comparison
+-- separately rejects a valid fact that belongs to a different certified witness.
+CREATE FUNCTION observed_commit.valid_record(fact_ JSONB) RETURNS BOOLEAN
+LANGUAGE SQL IMMUTABLE STRICT SET search_path=pg_catalog,pg_temp AS $$
+  SELECT public.observed_json_keys(fact_,ARRAY['schemaVersion','ledgerVersion','binding','generation','domain',
+      'subject','factId','sequence','priorVersion','sourceVersion','producerVersion','modelVersion','occurredAt',
+      'observedAt','payloadHash','payload'])
+    AND fact_->'schemaVersion'='1'::jsonb AND fact_->>'ledgerVersion'='observed-facts-v1'
+    AND observed_publication.valid_binding(fact_->'binding')
+    AND public.observed_json_integer(fact_->'generation',0,2147483647)
+    AND public.observed_subject_valid(domain_,subject_->>'kind',subject_id_)
+    AND subject_=observed_publication.subject_json(subject_->>'kind',subject_id_)
+    AND (subject_->>'kind'<>'CONNECTION' OR subject_id_=fact_->'binding'->>'connectionId' COLLATE "C")
+    AND public.observed_json_id(fact_->'factId') AND public.observed_json_integer(fact_->'sequence',1)
+    AND fact_->'sourceVersion'=to_jsonb(prefix_||trim_scale(sequence_)::text)
+    AND observed_publication.valid_prior(fact_->'priorVersion',prefix_,sequence_)
+    AND public.observed_json_id(fact_->'producerVersion')
+    AND fact_->>'modelVersion'='mock-business-observed-v1'
+    AND public.observed_json_time(fact_->'occurredAt')<=seen_
+    AND observed_commit.valid_hash(fact_->'payloadHash')
+    AND public.observed_payload_valid(domain_,fact_->'payload',subject_id_,seen_)
+  FROM (SELECT fact_->>'domain' AS domain_,fact_->'subject' AS subject_,
+    public.observed_json_time(fact_->'observedAt') AS seen_,
+    public.observed_json_number(fact_->'sequence') AS sequence_,
+    'observed-v1:g:'||trim_scale(public.observed_json_number(fact_->'generation'))::text||':e:' AS prefix_
+  ) AS fields
+  CROSS JOIN LATERAL (SELECT coalesce(subject_->>'externalSkuId',subject_->>'externalCampaignId',
+    subject_->>'connectionId','') AS subject_id_) AS identity
+$$;
 
 CREATE FUNCTION observed_commit.validate_records(records_ JSONB) RETURNS VOID
 LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
@@ -245,9 +273,7 @@ BEGIN
     RAISE EXCEPTION 'Observed source bound exceeded' USING ERRCODE='22003';
   END IF;
   IF EXISTS (SELECT FROM jsonb_array_elements(records_) AS r(fact_)
-    WHERE (public.observed_json_keys(fact_,ARRAY['schemaVersion','ledgerVersion','binding','generation','domain',
-      'subject','factId','sequence','priorVersion','sourceVersion','producerVersion','modelVersion','occurredAt',
-      'observedAt','payloadHash','payload']) AND jsonb_typeof(fact_->'payload')='object') IS NOT TRUE
+    WHERE observed_commit.valid_record(fact_) IS NOT TRUE
   ) THEN RAISE EXCEPTION 'Invalid observed source input' USING ERRCODE='22023'; END IF;
 END
 $$;

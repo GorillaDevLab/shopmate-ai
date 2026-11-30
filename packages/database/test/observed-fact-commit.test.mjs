@@ -1046,13 +1046,17 @@ async function assertUnchangedAppend(state, source) {
 }
 
 async function assertMalformedPageAttempts(client, first) {
+  const [fact] = first.records;
   for (const patch of [
     { fence: 0 },
     { pageIndex: 4096 },
     { pageIndex: 0.5 },
     { extra: null },
     { records: [null] },
-    { records: [{ ...first.records[0], oracle: false }] },
+    { records: [{ ...fact, oracle: false }] },
+    { records: [{ ...fact, sequence: 10.5 }] },
+    { records: [{ ...fact, payload: { ...fact.payload, quantity: "1" } }] },
+    { records: [{ ...fact, payload: { ...fact.payload, oracle: false } }] },
   ]) {
     await assert.rejects(append(client, { ...first, ...patch }), invalid);
   }
