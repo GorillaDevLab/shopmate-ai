@@ -29,6 +29,7 @@ const requiredTargetCounts = new Map([
   ["test/observed-fact-storage.test.mjs", 47],
   ["test/observed-generation-admission.test.mjs", 48],
   ["test/observed-publication.test.mjs", 30],
+  ["test/observed-fact-commit.test.mjs", 31],
 ]);
 const forbiddenEnvironment =
   /(?:DATABASE|OPERATOR|MIGRATION|SHADOW|DIRECT|POSTGRES).*URL|(?:^|_)DB(?:_|$).*URL|^PG[A-Z_]*$|^DOTENV_CONFIG_|^NODE_TEST_CONTEXT$|^METRIC_CURSOR_SECRET$/iu;
@@ -421,6 +422,14 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       "packages/database",
       "test/observed-publication.test.mjs",
       ["--restricted-observed-publication"],
+      {
+        TEST_DATABASE_URL: server.url,
+      },
+    );
+    await run(
+      "packages/database",
+      "test/observed-fact-commit.test.mjs",
+      ["--restricted-observed-commit"],
       {
         TEST_DATABASE_URL: server.url,
       },
