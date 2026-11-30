@@ -26,6 +26,13 @@ export {
   createObservedPublisher,
   type ObservedPublisherOptions,
 } from "./observations/observed-publication.js";
+export {
+  createObservedConsumer,
+  type ObservedConsumer,
+  type ObservedConsumerOptions,
+  type ObservedConsumerLease,
+  type ObservedLeaseRequest,
+} from "./observations/observed-writer.js";
 export { decodeNormalizedMetricSourceBundle } from "./metric-source-bundle.decode.js";
 export type * from "./metric-source-bundle.types.js";
 export type {
