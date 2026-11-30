@@ -267,14 +267,22 @@ $$;
 
 CREATE FUNCTION observed_commit.validate_records(records_ JSONB) RETURNS VOID
 LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
+DECLARE valid_ BOOLEAN;
 BEGIN
   -- JSONB may expand an original source page when it renders canonical whitespace.
   IF jsonb_array_length(records_)>200 OR octet_length(records_::text)>2097152 THEN
     RAISE EXCEPTION 'Observed source bound exceeded' USING ERRCODE='22003';
   END IF;
-  IF EXISTS (SELECT FROM jsonb_array_elements(records_) AS r(fact_)
-    WHERE observed_commit.valid_record(fact_) IS NOT TRUE
-  ) THEN RAISE EXCEPTION 'Invalid observed source input' USING ERRCODE='22023'; END IF;
+  SELECT count(*)=count(DISTINCT fact_->>'factId' COLLATE "C")
+    AND coalesce(bool_and(observed_commit.valid_record(fact_) IS TRUE
+      AND (prior_ IS NULL OR prior_<sequence_)),TRUE)
+  INTO valid_
+  FROM (
+    SELECT fact_,sequence_,lag(sequence_) OVER (ORDER BY ordinal_) AS prior_
+    FROM jsonb_array_elements(records_) WITH ORDINALITY AS r(fact_,ordinal_)
+    CROSS JOIN LATERAL (SELECT public.observed_json_number(fact_->'sequence') AS sequence_) AS number
+  ) AS ordered;
+  IF valid_ IS NOT TRUE THEN RAISE EXCEPTION 'Invalid observed source input' USING ERRCODE='22023'; END IF;
 END
 $$;
 
@@ -324,6 +332,20 @@ $$;
 CREATE FUNCTION observed_commit.assert_witness(request_ JSONB, header_ JSONB, records_ JSON) RETURNS VOID
 LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
+  IF EXISTS (
+    SELECT FROM jsonb_array_elements(request_->'records') AS r(fact_)
+    CROSS JOIN LATERAL (SELECT fact_->'payload'->'window' AS fact_window_,request_->'window' AS page_window_) AS windows
+    WHERE (
+      (fact_->'binding',fact_->'generation',fact_->'domain',fact_->'subject')
+        =(request_->'binding',request_->'generation',request_->'domain',request_->'subject')
+      AND public.observed_json_time(fact_->'observedAt')<=public.observed_json_time(request_->'through')
+      AND (fact_window_ IS NULL OR (
+        public.observed_json_time(fact_window_->'periodStart')>=public.observed_json_time(page_window_->'periodStart')
+        AND public.observed_json_time(fact_window_->'periodEnd')<=public.observed_json_time(page_window_->'periodEnd')
+        AND (fact_window_->'currency',fact_window_->'timezone')=(page_window_->'currency',page_window_->'timezone')
+      ))
+    ) IS NOT TRUE
+  ) THEN RAISE EXCEPTION 'Invalid observed source input' USING ERRCODE='22023'; END IF;
   IF (request_-ARRAY['grantId','fence','records']) IS DISTINCT FROM (header_-ARRAY['modelVersion','configHash'])
     OR request_->'records' IS DISTINCT FROM records_::jsonb THEN
     RAISE EXCEPTION 'Observed source conflict' USING ERRCODE='OP002';

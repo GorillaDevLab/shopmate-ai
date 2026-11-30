@@ -1075,6 +1075,12 @@ async function assertUnchangedAppend(state, source) {
 
 async function assertMalformedPageAttempts(client, first) {
   const [fact] = first.records;
+  const next = {
+    ...fact,
+    factId: "another-fact",
+    sequence: fact.sequence + 1,
+    sourceVersion: `observed-v1:g:${fact.generation}:e:${fact.sequence + 1}`,
+  };
   for (const patch of [
     { fence: 0 },
     { pageIndex: 4096 },
@@ -1085,6 +1091,10 @@ async function assertMalformedPageAttempts(client, first) {
     { records: [{ ...fact, sequence: 10.5 }] },
     { records: [{ ...fact, payload: { ...fact.payload, quantity: "1" } }] },
     { records: [{ ...fact, payload: { ...fact.payload, oracle: false } }] },
+    { records: [fact, fact] },
+    { records: [next, fact] },
+    { records: [{ ...fact, binding: { ...fact.binding, externalStoreId: "mock/other" } }] },
+    { records: [{ ...fact, observedAt: later }] },
   ]) {
     await assert.rejects(append(client, { ...first, ...patch }), invalid);
   }
