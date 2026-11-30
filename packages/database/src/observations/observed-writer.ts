@@ -14,7 +14,6 @@ import {
   type ObservedResult,
 } from "@shopmate/contracts";
 import type { Pool, PoolClient } from "pg";
-import { configureTransaction } from "../mock-platform/transaction.js";
 
 const maxBytes = 16 * 1024 * 1024;
 const maxPageRecords = 200;
@@ -278,7 +277,9 @@ async function transaction<T>(
     client = await pool.connect();
     client.on("error", onError);
     await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
-    await configureTransaction(client);
+    await client.query("SET LOCAL TIME ZONE 'UTC'");
+    await client.query("SET LOCAL lock_timeout='5s'");
+    await client.query("SET LOCAL statement_timeout='10s'");
     await client.query("SET LOCAL idle_in_transaction_session_timeout='10s'");
     if (discard) return failed("SOURCE_UNAVAILABLE");
     const result = await work(client);
