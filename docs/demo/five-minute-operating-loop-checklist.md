@@ -1,6 +1,6 @@
 # Five-minute operating loop rehearsal checklist
 
-Use this checklist with `docs/demo/five-minute-operating-loop.md`.
+Use this checklist with the [five-minute operating loop script](five-minute-operating-loop.md).
 
 ## Result values
 
@@ -159,25 +159,31 @@ End: `__:__`
 
 Start: `__:__`
 
-If the controlled response-loss runtime is not yet wired, mark this section `NOT_RUN`.
+Use a separate human-approved fixture attempt. Do not replay the successful write from section 5. If the fault control or dispatch evidence is unavailable, mark this check `NOT_RUN`. A prerecorded trace alone cannot pass the check.
 
 - [ ] Prepared response-loss failure is enabled without modifying production or real merchant data.
 - [ ] Only one execution identity is created for the write attempt.
-- [ ] Lost response does not become false `SUCCESS`.
-- [ ] Result remains `UNKNOWN` or equivalent safe unresolved state.
+- [ ] The Mock trace shows exactly one outbound write for the approved attempt, including retries that reuse an execution ID. Count reads separately.
+- [ ] The missing response alone never produces `SUCCEEDED`.
+- [ ] The initial outcome is `UNKNOWN` until independent evidence resolves it.
 - [ ] Automatic/blind write retry does not occur.
 - [ ] No operator action creates a duplicate execution just to obtain a response.
 - [ ] Independent read-back/verification is used to determine the resulting state.
-- [ ] Audit retains the ambiguous execution and its later resolution.
+- [ ] The read-back query targets the original execution, store, SKU, absolute price and currency.
+- [ ] Audit retains the initial ambiguity and any later resolution. Pending or unavailable evidence leaves this execution `UNKNOWN`.
 
-| Reference              | Value |
-| ---------------------- | ----- |
-| Fault scenario/control |       |
-| Original execution     |       |
-| Immediate result       |       |
-| Verification/read-back |       |
-| Final safe state       |       |
-| Audit reference        |       |
+| Reference                                   | Value |
+| ------------------------------------------- | ----- |
+| Fault scenario/control                      |       |
+| Original execution                          |       |
+| Proposal revision / approval ref            |       |
+| Dispatch trace / observation window         |       |
+| Writes before / after read-back             |       |
+| Immediate result                            |       |
+| Verification/read-back                      |       |
+| Expected / observed SKU, price and currency |       |
+| Final safe state                            |       |
+| Audit reference                             |       |
 
 Result: `PASS / FAIL / NOT_RUN`
 
@@ -196,13 +202,18 @@ If the integrated Daily Brief / inbox runtime is unavailable, mark this section 
 - [ ] Refresh/reopen does not create a second item.
 - [ ] Reprocessing the same eligible observation does not create a duplicate item.
 
-| Reference                      | Value |
-| ------------------------------ | ----- |
-| Brief/version                  |       |
-| Inbox/notification identity    |       |
-| Evidence refs                  |       |
-| Count before refresh/reprocess |       |
-| Count after refresh/reprocess  |       |
+Count only items for the same store, recipient and delivery identity. Record the item reference and matching count at each checkpoint. Expect the same single item throughout. Fail this check if a completed checkpoint shows zero matches, a replacement item or a duplicate. If replay is unavailable, keep the refresh evidence and mark replay `NOT_RUN`.
+
+| Reference                       | Value |
+| ------------------------------- | ----- |
+| Brief/version                   |       |
+| Inbox/notification identity     |       |
+| Evidence refs                   |       |
+| Store / synthetic recipient     |       |
+| Observation / revision          |       |
+| Initial item ref / count        |       |
+| After refresh, item ref / count |       |
+| After replay, item ref / count  |       |
 
 Result: `PASS / FAIL / NOT_RUN`
 
@@ -242,7 +253,13 @@ Before marking the overall rehearsal `PASS`:
 - [ ] Brief/inbox deduplication was observed.
 - [ ] No real platform write, deployment, live migration, email, SMS, or external-platform delivery occurred.
 
-If any runtime-dependent item above is `NOT_RUN`, the documentation may still be accepted as the P10-015 script deliverable, but the end-to-end rehearsal must remain `NOT_RUN`.
+Record each defect even when another step could not run. Use the first applicable rule for the overall result.
+
+1. `FAIL` if an observed check failed or the timed run exceeded five minutes.
+2. `NOT_RUN` if any required step, evidence or timing is missing and no failure was observed.
+3. `PASS` only when all required checks passed within five minutes.
+
+For a documentation-only review, leave the rehearsal `NOT_RUN`. P10-015 can deliver the script and checklist separately from the timed rehearsal in P10-016.
 
 ## 10. Final result
 

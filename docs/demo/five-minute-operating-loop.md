@@ -174,9 +174,9 @@ Expected acceptance:
 - the final claim is based on independent read-back;
 - the audit chain can be traced.
 
-### 3:20–4:20 — Write succeeded but response was lost
+### 3:20–4:20 — Verify a write after response loss
 
-Switch to the prepared controlled `write-response-loss` failure scenario when that runtime control is available.
+Arm the local `write-response-loss` control before a separate human-approved Mock attempt. Keep the successful example from the previous step intact. Never resubmit it to simulate a lost response.
 
 The intended condition is:
 
@@ -192,9 +192,11 @@ Do **not** create a second execution merely because the first response was lost.
 Instead:
 
 1. preserve the original execution reference;
-2. show that automatic blind retry is stopped;
+2. show the Mock dispatch trace for that attempt, including any retries under the same execution ID;
 3. invoke the independent read-back/verification path;
-4. resolve the state from read-back evidence when possible.
+4. compare the execution ID, store, SKU, currency and absolute target against the independent observation. Check the dispatch trace again after verification.
+
+For the price change, only a matching `VERIFIED` read-back supports `SUCCEEDED`. A `MISMATCH` means `FAILED`. If the response was lost and the read-back is pending or unavailable, keep the execution `UNKNOWN`. A safe unresolved outcome can demonstrate the retry guard without proving the write succeeded.
 
 Narration pattern:
 
@@ -207,7 +209,7 @@ Expected acceptance:
 - one execution identity remains traceable;
 - verification, not retry, determines the next safe state.
 
-If the response-loss control is not currently wired, describe this step only and mark it `NOT_RUN` in the checklist.
+If the response-loss control is unavailable, use a prepared trace only for explanation and mark this step `NOT_RUN` in the checklist.
 
 ### 4:20–5:00 — Daily Brief and inbox deduplication
 
@@ -219,7 +221,7 @@ Show that the operating event or action outcome:
 - appears through the intended in-app delivery path;
 - does not duplicate merely because the page is refreshed or the same eligible item is processed again.
 
-Where the runtime exposes an identity/fingerprint/version, record it in the checklist.
+Choose one eligible observation with a visible in-app delivery. Record its evidence, brief version, recipient and stable item reference in the [rehearsal checklist](five-minute-operating-loop-checklist.md). Refresh the inbox, then use the approved local control to reprocess the same observation without changing its revision. Compare the matching items after each step. A stable inbox total alone can hide a missing or replaced notification.
 
 Expected acceptance:
 
